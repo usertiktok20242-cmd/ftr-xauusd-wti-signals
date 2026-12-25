@@ -104,7 +104,7 @@ export function SignalPanel({
               Mengimbas Setup FTR Baharu...
             </h2>
             <p className="mt-0.5 text-[12px] text-[#64748B]">
-              Menunggu pengesahan candle tertutup yang memecahkan SNR.
+              Menunggu setup FTR baru...
             </p>
           </div>
         )}

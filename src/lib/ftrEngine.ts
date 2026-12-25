@@ -209,6 +209,56 @@ function buildFtrSetup(params: {
   };
 }
 
+export interface DetectFtrOptions {
+  /** Setup IDs already locked/closed for this slot; never lock them again. */
+  usedSetupIds?: readonly string[];
+  /** Zone keys (see makeSetupZoneKey) already used for this slot. */
+  usedZoneKeys?: readonly string[];
+  /** Current live price, used to reject setups whose SL/TP is already breached. */
+  livePrice?: number;
+}
+
+/** Identity of a zone independent of its ID, so the same zone cannot be locked twice. */
+export function makeSetupZoneKey(setup: Pick<FtrSetup, 'direction' | 'zoneLow' | 'zoneHigh'>): string {
+  return `${setup.direction}|${setup.zoneLow.toFixed(3)}|${setup.zoneHigh.toFixed(3)}`;
+}
+
+/**
+ * True when a candidate is no longer a fresh setup waiting for its FTB pullback:
+ * price already breached its SL, already reached its TP, or (while price is back
+ * outside the zone) the zone was already revisited after the base formed.
+ */
+export function isSetupAlreadyResolved(
+  setup: FtrSetup,
+  closedCandles: Candle[],
+  livePrice: number,
+  baseEndTime: number = setup.baseEndTime,
+): boolean {
+  const buy = setup.direction === 'BUY';
+  const slBreached = (low: number, high: number) => (buy ? low <= setup.stopLoss : high >= setup.stopLoss);
+  const tpReached = (low: number, high: number) => (buy ? high >= setup.takeProfit : low <= setup.takeProfit);
+
+  if (slBreached(livePrice, livePrice) || tpReached(livePrice, livePrice)) return true;
+
+  const baseEndIdx = closedCandles.findIndex((c) => c.time === baseEndTime);
+  const later = baseEndIdx >= 0 ? closedCandles.slice(baseEndIdx + 1) : [];
+  // SL breached by any closed candle after the base = invalidated.
+  if (later.some((c) => slBreached(c.low, c.high))) return true;
+  // TP is often anchored on the post-breakout extreme itself, so the extreme candle touching
+  // TP does not count; a LATER return to TP (after that extreme) means TP was already reached.
+  const tpTouchIdx = later.findIndex((c) => tpReached(c.low, c.high));
+  if (tpTouchIdx >= 0 && later.slice(tpTouchIdx + 1).some((c) => tpReached(c.low, c.high))) return true;
+
+  // Price inside the zone right now = cleanly entering on the FTB, allowed.
+  const insideZone = livePrice >= setup.zoneLow && livePrice <= setup.zoneHigh;
+  if (!insideZone) {
+    const afterConfirmation = baseEndIdx >= 0 ? closedCandles.slice(baseEndIdx + 3) : [];
+    const revisited = afterConfirmation.some((c) => (buy ? c.low <= setup.zoneHigh : c.high >= setup.zoneLow));
+    if (revisited) return true;
+  }
+  return false;
+}
+
 /**
  * Pure non-repainting FTR scanner.
  * Analyzes ONLY closed candles (excludes the final forming candle) so active signals never flicker or repaint.
@@ -219,10 +269,28 @@ export function detectFreshFtrSetup(
   candles: Candle[],
   nowIso: string = new Date().toISOString(),
   minAfterTime = 0,
+  options: DetectFtrOptions = {},
 ): FtrSetup | null {
   // Always drop the last (still forming) candle to guarantee zero repainting
   const closed = candles.length > 12 ? candles.slice(0, -1) : candles;
   if (closed.length < 18) return null;
+
+  // A watermark at/after the latest closed candle (e.g. the still-forming candle's timestamp)
+  // would reject every closed breakout, so ignore such an invalid watermark.
+  const latestClosedTime = closed[closed.length - 1].time;
+  const effectiveMinAfter = minAfterTime >= latestClosedTime ? 0 : minAfterTime;
+  const usedIds = new Set(options.usedSetupIds ?? []);
+  const usedZones = new Set(options.usedZoneKeys ?? []);
+  const referencePrice =
+    typeof options.livePrice === 'number' && Number.isFinite(options.livePrice) && options.livePrice > 0
+      ? options.livePrice
+      : closed[closed.length - 1].close;
+
+  const isLockable = (setup: FtrSetup, baseEndTime: number): boolean => {
+    if (usedIds.has(setup.id)) return false;
+    if (usedZones.has(makeSetupZoneKey(setup))) return false;
+    return !isSetupAlreadyResolved(setup, closed, referencePrice, baseEndTime);
+  };
 
   const avgRange = getAverageRange(closed, 24);
   const pip = getPipSize(pair);
@@ -237,7 +305,7 @@ export function detectFreshFtrSetup(
     const swingHighs = findSwingIndices(closed, 'high', pass.pivotWindow, closed.length - 6);
     const swingLows = findSwingIndices(closed, 'low', pass.pivotWindow, closed.length - 6);
 
-    const candidates: Array<{ score: number; setup: FtrSetup }> = [];
+    const candidates: Array<{ score: number; setup: FtrSetup; baseEndTime: number }> = [];
 
     // 1. Scan Bullish FTR (DBR): break Major Resistance -> base fails to return below SNR -> rally
     for (let s = swingHighs.length - 1; s >= 0; s--) {
@@ -247,7 +315,7 @@ export function detectFreshFtrSetup(
       // Look for first decisive breakout after SNR
       for (let b = snrIdx + 2; b < closed.length - 4; b++) {
         if (closed[b].close <= snrLevel) continue;
-        if (closed[b].time <= minAfterTime) continue;
+        if (closed[b].time <= effectiveMinAfter) continue;
 
         // Check for a small 1-2 candle base after breakout
         const baseStart = b + 1;
@@ -297,7 +365,7 @@ export function detectFreshFtrSetup(
           nowIso,
         });
 
-        candidates.push({ score: b + (touched ? 0 : 20), setup });
+        candidates.push({ score: b + (touched ? 0 : 20), setup, baseEndTime: closed[baseEnd].time });
         break;
       }
     }
@@ -309,7 +377,7 @@ export function detectFreshFtrSetup(
 
       for (let b = snrIdx + 2; b < closed.length - 4; b++) {
         if (closed[b].close >= snrLevel) continue;
-        if (closed[b].time <= minAfterTime) continue;
+        if (closed[b].time <= effectiveMinAfter) continue;
 
         const baseStart = b + 1;
         const baseEnd = Math.min(closed.length - 3, b + 2);
@@ -356,73 +424,20 @@ export function detectFreshFtrSetup(
           nowIso,
         });
 
-        candidates.push({ score: b + (touched ? 0 : 20), setup });
+        candidates.push({ score: b + (touched ? 0 : 20), setup, baseEndTime: closed[baseEnd].time });
         break;
       }
     }
 
-    if (candidates.length > 0) {
-      candidates.sort((a, b) => b.score - a.score);
-      return candidates[0].setup;
+    const lockable = candidates.filter((c) => isLockable(c.setup, c.baseEndTime));
+    if (lockable.length > 0) {
+      lockable.sort((a, b) => b.score - a.score);
+      return lockable[0].setup;
     }
   }
 
-  // Final deterministic fallback anchored strictly to recent closed candle momentum
-  const window = closed.slice(-30);
-  const firstHalf = window.slice(0, 15);
-  const secondHalf = window.slice(15);
-  const lastClosed = closed[closed.length - 1];
-  const baseIdx = Math.max(2, closed.length - 8);
-  const baseA = closed[baseIdx];
-  const baseB = closed[baseIdx + 1];
-  const bullishBias =
-    secondHalf[secondHalf.length - 1].close >= firstHalf[0].open;
-
-  if (bullishBias) {
-    const snrLevel = Math.max(...firstHalf.map((c) => c.high));
-    const current = lastClosed.close;
-    const zoneHeight = Math.max(avgRange * 0.9, pip * (pair === 'XAUUSD' ? 14 : 10));
-    const zoneHigh = roundPrice(pair, Math.min(baseA.high, current - pip * 4));
-    const zoneLow = roundPrice(pair, zoneHigh - zoneHeight);
-    const postHigh = Math.max(...secondHalf.map((c) => c.high), current + zoneHeight * 2.4);
-
-    return buildFtrSetup({
-      pair,
-      timeframe,
-      direction: 'BUY',
-      snrLevel: Math.min(snrLevel, zoneLow - pip * 2),
-      breakoutTime: closed[Math.max(1, baseIdx - 2)].time,
-      baseStartTime: baseA.time,
-      baseEndTime: baseB.time,
-      zoneHigh,
-      zoneLow,
-      postBreakoutExtreme: postHigh,
-      avgRange,
-      nowIso,
-    });
-  } else {
-    const snrLevel = Math.min(...firstHalf.map((c) => c.low));
-    const current = lastClosed.close;
-    const zoneHeight = Math.max(avgRange * 0.9, pip * (pair === 'XAUUSD' ? 14 : 10));
-    const zoneLow = roundPrice(pair, Math.max(baseA.low, current + pip * 4));
-    const zoneHigh = roundPrice(pair, zoneLow + zoneHeight);
-    const postLow = Math.min(...secondHalf.map((c) => c.low), current - zoneHeight * 2.4);
-
-    return buildFtrSetup({
-      pair,
-      timeframe,
-      direction: 'SELL',
-      snrLevel: Math.max(snrLevel, zoneHigh + pip * 2),
-      breakoutTime: closed[Math.max(1, baseIdx - 2)].time,
-      baseStartTime: baseA.time,
-      baseEndTime: baseB.time,
-      zoneHigh,
-      zoneLow,
-      postBreakoutExtreme: postLow,
-      avgRange,
-      nowIso,
-    });
-  }
+  // No valid fresh structural FTR found. Return null cleanly instead of fabricating a fallback zone.
+  return null;
 }
 
 export interface AdvanceResult {

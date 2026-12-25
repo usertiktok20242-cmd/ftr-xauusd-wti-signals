@@ -11,6 +11,7 @@ import {
   getRiskLabelForTimeframe,
   getRiskTierForTimeframe,
   getLatestFiveHistory,
+  makeSetupZoneKey,
   priceDiffToPips,
 } from './ftrEngine';
 import type { Candle, FtrSetup } from './types';
@@ -207,4 +208,68 @@ test('M5 setups are High Risk and M15 setups are Low Risk with distinct setup ID
   assert.equal(m15Setup.riskTier, 'low');
   assert.equal(m15Setup.riskLabel, 'Low Risk (M15)');
   assert.notEqual(m5Setup.id, m15Setup.id);
+});
+
+function makeFlatCandles(): Candle[] {
+  const baseTime = 1798100000;
+  return Array.from({ length: 40 }, (_, i) => ({
+    time: baseTime + i * 300,
+    open: 3620,
+    high: 3620.3,
+    low: 3619.8,
+    close: 3620.1,
+    volume: 10,
+  }));
+}
+
+test('returns null when no structural FTR exists (no fabricated fallback)', () => {
+  assert.equal(detectFreshFtrSetup('XAUUSD', 'M5', makeFlatCandles(), '2026-12-25T08:00:00Z'), null);
+  // Too few candles also returns null cleanly
+  assert.equal(detectFreshFtrSetup('WTI', 'M15', makeFlatCandles().slice(0, 10)), null);
+});
+
+test('used setup IDs / zones and already-breached setups are skipped', () => {
+  const candles = makeBullishFtrCandles();
+  const setup = detectFreshFtrSetup('XAUUSD', 'M5', candles, '2026-12-25T08:00:00Z');
+  assert.ok(setup);
+
+  // Same ID already used -> not locked again
+  assert.equal(
+    detectFreshFtrSetup('XAUUSD', 'M5', candles, '2026-12-25T08:00:00Z', 0, { usedSetupIds: [setup.id] }),
+    null,
+  );
+  // Same zone already used -> not locked again
+  assert.equal(
+    detectFreshFtrSetup('XAUUSD', 'M5', candles, '2026-12-25T08:00:00Z', 0, {
+      usedZoneKeys: [makeSetupZoneKey(setup)],
+    }),
+    null,
+  );
+  // Live price already beyond SL -> rejected
+  assert.equal(
+    detectFreshFtrSetup('XAUUSD', 'M5', candles, '2026-12-25T08:00:00Z', 0, { livePrice: setup.stopLoss - 0.5 }),
+    null,
+  );
+  // Live price already beyond TP -> rejected
+  assert.equal(
+    detectFreshFtrSetup('XAUUSD', 'M5', candles, '2026-12-25T08:00:00Z', 0, { livePrice: setup.takeProfit + 0.5 }),
+    null,
+  );
+  // Live price above the zone, waiting for FTB -> still lockable
+  const waiting = detectFreshFtrSetup('XAUUSD', 'M5', candles, '2026-12-25T08:00:00Z', 0, {
+    livePrice: setup.zoneHigh + 0.5,
+  });
+  assert.equal(waiting?.id, setup.id);
+});
+
+test('forming-candle watermark does not block closed structural breakouts', () => {
+  const candles = makeBullishFtrCandles();
+  const setup = detectFreshFtrSetup('XAUUSD', 'M5', candles, '2026-12-25T08:00:00Z');
+  assert.ok(setup);
+  const formingTime = candles[candles.length - 1].time;
+  const withFormingWatermark = detectFreshFtrSetup('XAUUSD', 'M5', candles, '2026-12-25T08:00:00Z', formingTime);
+  assert.equal(withFormingWatermark?.id, setup.id);
+  // A genuine watermark after the breakout still filters older breakouts
+  const afterBreakout = detectFreshFtrSetup('XAUUSD', 'M5', candles, '2026-12-25T08:00:00Z', setup.breakoutTime);
+  assert.notEqual(afterBreakout?.id, setup.id);
 });

@@ -8,6 +8,7 @@ import {
   appendClosedHistory,
   createEmptySlots,
   detectFreshFtrSetup,
+  makeSetupZoneKey,
   formatPips,
   formatPrice,
   getRiskLabelForTimeframe,
@@ -20,7 +21,9 @@ import type {
   FtrSetup,
   MarketFeedStatus,
   RiskTier,
+
   ServerFtrState,
+  SlotKey,
 } from './src/lib/types.js';
 
 dotenv.config();
@@ -502,33 +505,88 @@ function ensureDataDir(): void {
   }
 }
 
-function loadServerFtrState(): ServerFtrState {
+const SLOT_KEYS: SlotKey[] = ['XAUUSD:M5', 'XAUUSD:M15', 'WTI:M5', 'WTI:M15'];
+const USED_SETUPS_MAX = 500;
+
+interface UsedSetups {
+  ids: string[];
+  zones: string[];
+}
+
+type ServerFtrStateWithUsed = ServerFtrState & {
+  usedSetups: Record<SlotKey, UsedSetups>;
+};
+
+function createEmptyUsedSetups(): Record<SlotKey, UsedSetups> {
+  return {
+    'XAUUSD:M5': { ids: [], zones: [] },
+    'XAUUSD:M15': { ids: [], zones: [] },
+    'WTI:M5': { ids: [], zones: [] },
+    'WTI:M15': { ids: [], zones: [] },
+  };
+}
+
+function sanitizeUsed(raw: unknown): UsedSetups {
+  const obj = (raw ?? {}) as Partial<UsedSetups>;
+  return {
+    ids: Array.isArray(obj.ids) ? obj.ids.filter((x): x is string => typeof x === 'string').slice(-USED_SETUPS_MAX) : [],
+    zones: Array.isArray(obj.zones) ? obj.zones.filter((x): x is string => typeof x === 'string').slice(-USED_SETUPS_MAX) : [],
+  };
+}
+
+/** Remember a setup ID + zone for a slot so it can never be locked again. */
+function rememberUsedSetup(slotKey: SlotKey, setup: FtrSetup | null | undefined): void {
+  if (!setup) return;
+  const used = serverFtrState.usedSetups[slotKey];
+  const zone = makeSetupZoneKey(setup);
+  if (!used.ids.includes(setup.id)) used.ids.push(setup.id);
+  if (!used.zones.includes(zone)) used.zones.push(zone);
+  if (used.ids.length > USED_SETUPS_MAX) used.ids = used.ids.slice(-USED_SETUPS_MAX);
+  if (used.zones.length > USED_SETUPS_MAX) used.zones = used.zones.slice(-USED_SETUPS_MAX);
+}
+
+function loadServerFtrState(): ServerFtrStateWithUsed {
+  const usedSetups = createEmptyUsedSetups();
+  let slots = createEmptySlots();
+  let history: ClosedSetupRecord[] = [];
+  let updatedAt = new Date().toISOString();
   try {
     if (fs.existsSync(FTR_STATE_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(FTR_STATE_FILE, 'utf8')) as Partial<ServerFtrState>;
+      const parsed = JSON.parse(fs.readFileSync(FTR_STATE_FILE, 'utf8')) as Partial<ServerFtrStateWithUsed>;
       const empty = createEmptySlots();
-      return {
-        slots: {
-          'XAUUSD:M5': parsed.slots?.['XAUUSD:M5'] ?? empty['XAUUSD:M5'],
-          'XAUUSD:M15': parsed.slots?.['XAUUSD:M15'] ?? empty['XAUUSD:M15'],
-          'WTI:M5': parsed.slots?.['WTI:M5'] ?? empty['WTI:M5'],
-          'WTI:M15': parsed.slots?.['WTI:M15'] ?? empty['WTI:M15'],
-        },
-        history: Array.isArray(parsed.history) ? parsed.history : [],
-        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      slots = {
+        'XAUUSD:M5': parsed.slots?.['XAUUSD:M5'] ?? empty['XAUUSD:M5'],
+        'XAUUSD:M15': parsed.slots?.['XAUUSD:M15'] ?? empty['XAUUSD:M15'],
+        'WTI:M5': parsed.slots?.['WTI:M5'] ?? empty['WTI:M5'],
+        'WTI:M15': parsed.slots?.['WTI:M15'] ?? empty['WTI:M15'],
       };
+      history = Array.isArray(parsed.history) ? parsed.history : [];
+      updatedAt = typeof parsed.updatedAt === 'string' ? parsed.updatedAt : updatedAt;
+      for (const key of SLOT_KEYS) usedSetups[key] = sanitizeUsed(parsed.usedSetups?.[key]);
     }
   } catch {
     // Fall back to fresh state
   }
-  return {
-    slots: createEmptySlots(),
-    history: [],
-    updatedAt: new Date().toISOString(),
-  };
+  const state: ServerFtrStateWithUsed = { slots, history, updatedAt, usedSetups };
+  // Seed used IDs from closed history and currently locked setups.
+  for (const key of SLOT_KEYS) {
+    const [pair, tf] = key.split(':');
+    for (const rec of history) {
+      if (rec.pair === pair && rec.timeframe === tf && !usedSetups[key].ids.includes(rec.id)) {
+        usedSetups[key].ids.push(rec.id);
+      }
+    }
+    const locked = slots[key]?.lockedSetup;
+    if (locked) {
+      if (!usedSetups[key].ids.includes(locked.id)) usedSetups[key].ids.push(locked.id);
+      const zone = makeSetupZoneKey(locked);
+      if (!usedSetups[key].zones.includes(zone)) usedSetups[key].zones.push(zone);
+    }
+  }
+  return state;
 }
 
-let serverFtrState: ServerFtrState = loadServerFtrState();
+let serverFtrState: ServerFtrStateWithUsed = loadServerFtrState();
 
 function saveServerFtrState(): void {
   try {
@@ -839,9 +897,26 @@ async function runServerFtrScan(): Promise<void> {
         const slotKey = makeSlotKey(pair, tf);
         const slot = serverFtrState.slots[slotKey];
 
+        const closedCandles = candles.length > 12 ? candles.slice(0, -1) : candles;
+        const lastClosedCandleTime = closedCandles[closedCandles.length - 1]?.time ?? 0;
+        const used = serverFtrState.usedSetups[slotKey];
+        const detectOptions = {
+          usedSetupIds: used.ids,
+          usedZoneKeys: used.zones,
+          livePrice: quote.price,
+        };
+
         if (!slot.lockedSetup) {
-          const fresh = detectFreshFtrSetup(pair, tf, candles, nowIso, slot.lastScannedCandleTime);
+          const fresh = detectFreshFtrSetup(
+            pair,
+            tf,
+            candles,
+            nowIso,
+            slot.lastScannedCandleTime,
+            detectOptions,
+          );
           if (fresh) {
+            rememberUsedSetup(slotKey, fresh);
             serverFtrState.slots[slotKey] = {
               lockedSetup: fresh,
               lastScannedCandleTime: slot.lastScannedCandleTime,
@@ -863,14 +938,21 @@ async function runServerFtrScan(): Promise<void> {
             dirty = true;
             if (res.closedRecord) {
               const rec = res.closedRecord;
+              rememberUsedSetup(slotKey, slot.lockedSetup);
               serverFtrState.history = appendClosedHistory(serverFtrState.history, rec);
               void notifyTelegramOutcome(rec);
 
-              const closedCandleTime = candles[candles.length - 1]?.time ?? 0;
-              const nextFresh = detectFreshFtrSetup(pair, tf, candles, nowIso, closedCandleTime);
+              // Watermark = last CLOSED candle, so breakouts confirmed on later closed bars
+              // can still be detected (the forming candle's timestamp would block them all).
+              const nextFresh = detectFreshFtrSetup(pair, tf, candles, nowIso, lastClosedCandleTime, {
+                ...detectOptions,
+                usedSetupIds: serverFtrState.usedSetups[slotKey].ids,
+                usedZoneKeys: serverFtrState.usedSetups[slotKey].zones,
+              });
+              if (nextFresh) rememberUsedSetup(slotKey, nextFresh);
               serverFtrState.slots[slotKey] = {
                 lockedSetup: nextFresh,
-                lastScannedCandleTime: closedCandleTime,
+                lastScannedCandleTime: lastClosedCandleTime,
               };
               if (nextFresh) {
                 void notifyTelegramSetup(nextFresh);

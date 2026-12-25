@@ -608,7 +608,7 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="mt-2 text-[12.5px] text-[#64748B]">
-                    Menunggu pengesahan candle tertutup {card.tf} untuk {pair}.
+                    Menunggu setup FTR baru {card.tf} untuk {pair}...
                   </div>
                 )}
               </button>
