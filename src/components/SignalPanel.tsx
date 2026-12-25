@@ -9,7 +9,7 @@ import {
   getRiskTierForTimeframe,
   priceDiffToPips,
 } from '../lib/ftrEngine';
-import type { FtrSetup, PairKey, RiskConfig } from '../lib/types';
+import type { FtrSetup, PairKey, RiskConfig, SetupDirection } from '../lib/types';
 
 interface SignalPanelProps {
   pair: PairKey;
@@ -17,6 +17,7 @@ interface SignalPanelProps {
   setup: FtrSetup | null;
   riskConfig: RiskConfig;
   onChangeRisk: (next: RiskConfig) => void;
+  h1Direction?: SetupDirection | null;
 }
 
 export function SignalPanel({
@@ -25,6 +26,7 @@ export function SignalPanel({
   setup,
   riskConfig,
   onChangeRisk,
+  h1Direction = null,
 }: SignalPanelProps) {
   const floatingPips = calculateFloatingPips(setup, livePrice);
   const calc = setup
@@ -80,6 +82,26 @@ export function SignalPanel({
           })()}
         </div>
 
+
+        <div className="mt-2 flex flex-wrap items-center gap-1.5" data-testid="h1-direction-badge">
+          <span
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+              h1Direction === 'BUY'
+                ? 'bg-[#0A0A0A] text-white border-[#0A0A0A]'
+                : h1Direction === 'SELL'
+                  ? 'bg-[#FDF2F8] text-[#BE185D] border-[#FBCFE8]'
+                  : 'bg-[#F1F5F9] text-[#64748B] border-[#E2E8F0]'
+            }`}
+          >
+            Arah H1: {h1Direction ?? 'Menunggu'}
+          </span>
+          <span className="text-[11px] text-[#64748B]">
+            {h1Direction
+              ? `Setup ${h1Direction} sahaja · 24 jam`
+              : 'Tiada BO H1 jelas · tunggu'}
+          </span>
+        </div>
+
         {setup ? (
           <div className="mt-1.5 flex items-baseline justify-between gap-3">
             <div className="flex items-baseline gap-2">
@@ -111,11 +133,21 @@ export function SignalPanel({
 
         {setup && (
           <div className="mt-1 flex items-center justify-between text-[11.5px]">
-            <span className="text-[#475569]">
-              Status:{' '}
-              <strong className="font-semibold text-[#0F172A]">
-                {setup.status === 'ACTIVE' ? 'FTB Aktif (Dalam Posisi)' : 'Menunggu FTB Pertama'}
-              </strong>
+            <span className="text-[#475569] inline-flex items-center gap-1.5 flex-wrap">
+              <span>
+                Status:{' '}
+                <strong className="font-semibold text-[#0F172A]">
+                  {setup.status === 'ACTIVE' ? 'FTB Aktif (Dalam Posisi)' : 'Menunggu FTB Pertama'}
+                </strong>
+              </span>
+              {setup.status === 'ACTIVE' && setup.beArmed && (
+                <span
+                  className="px-1.5 py-0.5 rounded-full text-[10.5px] font-semibold bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE]"
+                  data-testid="be-active-badge"
+                >
+                  BE +50p Aktif
+                </span>
+              )}
             </span>
             <span
               className={`font-mono tabular-nums font-medium ${
@@ -159,9 +191,15 @@ export function SignalPanel({
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-[#DC2626] font-medium">Stop Loss (SL)</span>
-              <span className="font-mono tabular-nums font-semibold text-[#DC2626]">
-                {formatPrice(pair, setup.stopLoss)} · -{setup.riskPips.toFixed(1)}p
+              <span className={`font-medium ${setup.beArmed ? 'text-[#1D4ED8]' : 'text-[#DC2626]'}`}>
+                {setup.beArmed ? 'SL (BE)' : 'Stop Loss (SL)'}
+              </span>
+              <span
+                className={`font-mono tabular-nums font-semibold ${setup.beArmed ? 'text-[#1D4ED8]' : 'text-[#DC2626]'}`}
+              >
+                {setup.beArmed
+                  ? `${formatPrice(pair, setup.entryPrice)} · BE 0.0p (SL asal ${formatPrice(pair, setup.stopLoss)})`
+                  : `${formatPrice(pair, setup.stopLoss)} · -${setup.riskPips.toFixed(1)}p`}
               </span>
             </div>
             <div className="flex items-center justify-between">
@@ -291,6 +329,22 @@ export function SignalPanel({
             <li className="flex items-center justify-between">
               <span>4. SL/TP Terkunci</span>
               <span className="font-mono text-[11px] text-[#059669]">Sah</span>
+            </li>
+            <li className="flex items-center justify-between">
+              <span>5. Arah H1 searah setup</span>
+              <span className="font-mono text-[11px] text-[#059669]">
+                {setup.h1Direction ?? setup.direction}
+              </span>
+            </li>
+            <li className="flex items-center justify-between">
+              <span>6. BE selepas +50 pip</span>
+              <span
+                className={`font-mono text-[11px] ${
+                  setup.beArmed ? 'text-[#1D4ED8]' : 'text-[#64748B]'
+                }`}
+              >
+                {setup.beArmed ? 'BE Aktif' : 'Belum'}
+              </span>
             </li>
           </ul>
         </div>

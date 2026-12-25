@@ -273,3 +273,192 @@ test('forming-candle watermark does not block closed structural breakouts', () =
   const afterBreakout = detectFreshFtrSetup('XAUUSD', 'M5', candles, '2026-12-25T08:00:00Z', setup.breakoutTime);
   assert.notEqual(afterBreakout?.id, setup.id);
 });
+
+import {
+  BE_TRIGGER_PIPS,
+  computeH1Direction,
+  getClosedH1Candles,
+  isSetupAlignedWithH1,
+  getEffectiveStopLoss,
+} from './ftrEngine';
+import fs from 'node:fs';
+
+function makeActiveSetup(pair: 'XAUUSD' | 'WTI', direction: 'BUY' | 'SELL'): FtrSetup {
+  const entry = pair === 'XAUUSD' ? 3632.0 : 81.2;
+  const risk = pair === 'XAUUSD' ? 2.5 : 0.25;
+  const reward = pair === 'XAUUSD' ? 10.0 : 1.0;
+  const sign = direction === 'BUY' ? 1 : -1;
+  return {
+    id: `BE-${pair}-${direction}`,
+    pair,
+    timeframe: 'M15',
+    riskTier: 'low',
+    riskLabel: 'Low Risk (M15)',
+    direction,
+    pattern: direction === 'BUY' ? 'DBR' : 'RBD',
+    status: 'ACTIVE',
+    locked: true,
+    nonRepaint: true,
+    snrLevel: entry,
+    breakoutTime: 1000,
+    baseStartTime: 1300,
+    baseEndTime: 1600,
+    zoneHigh: entry + (pair === 'XAUUSD' ? 1 : 0.1),
+    zoneLow: entry - (pair === 'XAUUSD' ? 1 : 0.1),
+    entryPrice: entry,
+    stopLoss: entry - sign * risk,
+    takeProfit: entry + sign * reward,
+    riskPips: 25,
+    rewardPips: 100,
+    riskReward: 4,
+    zoneFresh: false,
+    createdAt: '2026-12-24T10:00:00Z',
+    enteredAt: '2026-12-24T10:05:00Z',
+    notes: 'BE test',
+    sopChecklist: {
+      snrIdentified: true,
+      breakoutConfirmed: true,
+      baseMarkedFresh: true,
+      ftbTriggered: true,
+      riskDefined: true,
+    },
+  };
+}
+
+test('BE arms at +50 pips (XAUUSD +5.00, WTI +0.50) and closes as BE (0 pips) on pullback to entry', () => {
+  assert.equal(BE_TRIGGER_PIPS, 50);
+
+  for (const pair of ['XAUUSD', 'WTI'] as const) {
+    const beDist = pair === 'XAUUSD' ? 5.0 : 0.5;
+    for (const direction of ['BUY', 'SELL'] as const) {
+      const sign = direction === 'BUY' ? 1 : -1;
+      const setup = makeActiveSetup(pair, direction);
+      const entry = setup.entryPrice;
+
+      // +49 pips: not yet armed, original SL still active
+      const before = advanceLockedSetup(setup, entry + sign * beDist * 0.98, '2026-12-24T10:10:00Z');
+      assert.equal(before.changed, false);
+      assert.equal(before.nextSetup?.beArmed ?? false, false);
+
+      // +50 pips: BE armed, effective SL moves to entry
+      const armed = advanceLockedSetup(setup, entry + sign * beDist, '2026-12-24T10:11:00Z');
+      assert.equal(armed.changed, true);
+      assert.equal(armed.beJustArmed, true);
+      assert.equal(armed.nextSetup?.beArmed, true);
+      assert.equal(armed.nextSetup?.beArmedAt, Date.parse('2026-12-24T10:11:00Z'));
+      assert.equal(armed.nextSetup?.stopLoss, setup.stopLoss); // original SL kept for display
+      assert.equal(getEffectiveStopLoss(armed.nextSetup!), entry);
+      assert.equal(armed.closedRecord, null);
+
+      // Pullback toward entry but not touching it: stays open
+      const pull = advanceLockedSetup(armed.nextSetup, entry + sign * beDist * 0.2, '2026-12-24T10:20:00Z');
+      assert.equal(pull.closedRecord, null);
+      assert.equal(pull.nextSetup?.beArmed, true);
+      assert.equal(pull.beJustArmed ?? false, false);
+
+      // Back to entry: closes BE at 0 pips
+      const be = advanceLockedSetup(pull.nextSetup, entry, '2026-12-24T10:30:00Z');
+      assert.equal(be.nextSetup, null);
+      assert.equal(be.closedRecord?.outcome, 'BE');
+      assert.equal(be.closedRecord?.pips, 0);
+      assert.equal(be.closedRecord?.closePrice, entry);
+
+      // Gap through entry after BE armed is still BE, not a full SL loss
+      const gap = advanceLockedSetup(armed.nextSetup, setup.stopLoss - sign * 1, '2026-12-24T10:31:00Z');
+      assert.equal(gap.closedRecord?.outcome, 'BE');
+      assert.equal(gap.closedRecord?.pips, 0);
+
+      // TP after BE armed is still a WIN
+      const win = advanceLockedSetup(armed.nextSetup, setup.takeProfit + sign * 0.01, '2026-12-24T10:40:00Z');
+      assert.equal(win.closedRecord?.outcome, 'WIN');
+      assert.equal(win.closedRecord?.pips, 100);
+
+      // Without BE armed, hitting original SL is still LOSS
+      const loss = advanceLockedSetup(setup, setup.stopLoss, '2026-12-24T10:41:00Z');
+      assert.equal(loss.closedRecord?.outcome, 'LOSS');
+    }
+  }
+});
+
+test('BE is not armed while setup is still waiting for FTB', () => {
+  const setup = { ...makeActiveSetup('XAUUSD', 'BUY'), status: 'WAITING_FTB' as const };
+  // Price far above the zone (never returned) and beyond +50 pips from entry: stays waiting, no BE
+  const res = advanceLockedSetup(setup, setup.entryPrice + 6, '2026-12-24T10:10:00Z');
+  assert.equal(res.nextSetup?.status, 'WAITING_FTB');
+  assert.equal(res.nextSetup?.beArmed ?? false, false);
+});
+
+test('winrate counts BE separately and excludes it from WIN / (WIN + LOSS)', () => {
+  const now = new Date('2026-12-24T15:00:00Z');
+  const seed = createSeedState(now);
+  const withBe = appendClosedHistory(seed.history, {
+    id: 'BE-REC',
+    pair: 'XAUUSD',
+    timeframe: 'M15',
+    direction: 'BUY',
+    pattern: 'DBR',
+    entryPrice: 3632,
+    stopLoss: 3629.5,
+    takeProfit: 3642,
+    closePrice: 3632,
+    outcome: 'BE',
+    pips: 0,
+    riskReward: 4,
+    openedAt: now.toISOString(),
+    closedAt: now.toISOString(),
+  });
+  const stats = calculateWinrateStats(withBe, now, 'ALL');
+  assert.equal(stats.dailyWins, 2);
+  assert.equal(stats.dailyLosses, 1);
+  assert.equal(stats.dailyBreakevens, 1);
+  assert.equal(stats.dailyTotal, 3);
+  assert.equal(stats.dailyWinrate, 66.7);
+  assert.equal(stats.monthlyBreakevens, 1);
+  assert.equal(stats.monthlyWinrate, 80.0);
+});
+
+test('H1 direction filter blocks counter-H1 FTR setups and allows aligned setups', () => {
+  assert.equal(isSetupAlignedWithH1('BUY', 'BUY'), true);
+  assert.equal(isSetupAlignedWithH1('SELL', 'SELL'), true);
+  assert.equal(isSetupAlignedWithH1('BUY', 'SELL'), false);
+  assert.equal(isSetupAlignedWithH1('SELL', 'BUY'), false);
+  assert.equal(isSetupAlignedWithH1('BUY', null), false);
+  assert.equal(isSetupAlignedWithH1('SELL', null), false);
+});
+
+test('H1 close-line direction matches verified backtest reference and ignores the forming H1 bar', () => {
+  const fixture = JSON.parse(
+    fs.readFileSync(new URL('./fixtures/h1-direction-reference.json', import.meta.url), 'utf8'),
+  ) as {
+    cases: Array<{
+      pair: 'XAUUSD' | 'WTI';
+      candles: Candle[];
+      expected: Array<[number, 'BUY' | 'SELL' | null]>;
+    }>;
+  };
+  let compared = 0;
+  for (const c of fixture.cases) {
+    for (const [k, expected] of c.expected) {
+      // Evaluate during the hour AFTER bar k closed, while bar k+1 is still forming.
+      const nowSec = c.candles[k].time + 3600 + 600;
+      const input = c.candles.slice(Math.max(0, k - 420), k + 2);
+      const closed = getClosedH1Candles(input, nowSec);
+      assert.ok(closed.every((bar) => bar.time + 3600 <= nowSec));
+      assert.equal(closed[closed.length - 1].time, c.candles[k].time);
+      assert.equal(computeH1Direction(input, c.pair, nowSec), expected, `${c.pair} k=${k}`);
+      compared++;
+    }
+  }
+  assert.ok(compared > 50, `expected reference comparisons, got ${compared}`);
+});
+
+test('H1 direction is null when there are not enough closed H1 bars', () => {
+  const candles: Candle[] = Array.from({ length: 5 }, (_, i) => ({
+    time: 1798100000 + i * 3600,
+    open: 3600 + i,
+    high: 3601 + i,
+    low: 3599 + i,
+    close: 3600.5 + i,
+  }));
+  assert.equal(computeH1Direction(candles, 'XAUUSD', 1798100000 + 10 * 3600), null);
+});

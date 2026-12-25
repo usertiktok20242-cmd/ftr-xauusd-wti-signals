@@ -5,7 +5,7 @@ export type RiskTier = 'high' | 'low';
 export type SlotKey = 'XAUUSD:M5' | 'XAUUSD:M15' | 'WTI:M5' | 'WTI:M15';
 export type SetupDirection = 'BUY' | 'SELL';
 export type SetupStatus = 'WAITING_FTB' | 'ACTIVE';
-export type SetupOutcome = 'WIN' | 'LOSS' | 'MISSED_TP';
+export type SetupOutcome = 'WIN' | 'LOSS' | 'MISSED_TP' | 'BE';
 export type NavTab = 'chart' | 'history' | 'sop';
 export type ChartSource = 'ftr' | 'tradingview';
 
@@ -42,6 +42,9 @@ export interface MarketFeedStatus {
   xauLive: boolean;
   wtiLive: boolean;
   updatedAt: number;
+  h1Direction?: Record<PairKey, SetupDirection | null>;
+  h1ClosedBars?: Record<PairKey, number>;
+  h1Bars?: Record<PairKey, number>;
 }
 
 export interface TelegramStatus {
@@ -77,6 +80,9 @@ export interface FtrSetup {
   zoneFresh: boolean;
   createdAt: string; // ISO string
   enteredAt?: string; // ISO string when FTB triggered
+  h1Direction?: SetupDirection; // H1 close-line BO direction when the setup was locked
+  beArmed?: boolean; // true once price reached +50 pips and SL moved to entry
+  beArmedAt?: number; // unix ms when BE was armed
   notes: string;
   sopChecklist: {
     snrIdentified: boolean;
@@ -100,7 +106,8 @@ export interface ClosedSetupRecord {
   takeProfit: number;
   closePrice: number;
   outcome: SetupOutcome;
-  pips: number; // positive for WIN, negative for LOSS, 0 for MISSED_TP
+  pips: number; // positive for WIN, negative for LOSS, 0 for MISSED_TP / BE
+  beArmed?: boolean;
   riskReward: number;
   openedAt: string; // ISO
   closedAt: string; // ISO
@@ -112,11 +119,13 @@ export interface WinrateStats {
   dailyLosses: number;
   dailyWinrate: number;
   dailyPips: number;
+  dailyBreakevens: number;
   monthlyTotal: number;
   monthlyWins: number;
   monthlyLosses: number;
   monthlyWinrate: number;
   monthlyPips: number;
+  monthlyBreakevens: number;
   totalPipsWin: number; // sum of positive winning pips
   totalNetPips: number;
 }
@@ -143,6 +152,8 @@ export interface ServerFtrState {
   slots: Record<SlotKey, PairState>;
   history: ClosedSetupRecord[];
   updatedAt: string;
+  h1Direction?: Record<PairKey, SetupDirection | null>;
+  h1ClosedBars?: Record<PairKey, number>;
 }
 
 export interface AppPersistedState {

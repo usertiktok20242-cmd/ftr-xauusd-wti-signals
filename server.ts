@@ -7,7 +7,10 @@ import {
   advanceLockedSetup,
   appendClosedHistory,
   createEmptySlots,
+  computeH1Direction,
   detectFreshFtrSetup,
+  getClosedH1Candles,
+  isSetupAlignedWithH1,
   makeSetupZoneKey,
   formatPips,
   formatPrice,
@@ -21,6 +24,7 @@ import type {
   FtrSetup,
   MarketFeedStatus,
   RiskTier,
+  SetupDirection,
 
   ServerFtrState,
   SlotKey,
@@ -30,6 +34,7 @@ dotenv.config();
 
 type PairKey = 'XAUUSD' | 'WTI';
 type TimeframeKey = 'M1' | 'M5' | 'M15';
+type SeriesTimeframe = TimeframeKey | 'H1';
 
 interface RawCandle {
   time: number; // unix seconds
@@ -72,16 +77,18 @@ const SYMBOLS: Record<PairKey, string> = {
   WTI: 'OANDA:WTICOUSD',
 };
 
-const TV_RES: Record<TimeframeKey, string> = {
+const TV_RES: Record<SeriesTimeframe, string> = {
   M1: '1',
   M5: '5',
   M15: '15',
+  H1: '60',
 };
 
-const TF_SECONDS: Record<TimeframeKey, number> = {
+const TF_SECONDS: Record<SeriesTimeframe, number> = {
   M1: 60,
   M5: 300,
   M15: 900,
+  H1: 3600,
 };
 
 function sanitizePair(input: unknown): PairKey {
@@ -104,6 +111,13 @@ function roundPrice(pair: PairKey, value: number): number {
 // ---------------------------------------------------------------------------
 
 const MAX_BARS = 140;
+// H1 direction uses a 350-bar closed window (same as the verified backtest); keep extra headroom.
+const MAX_H1_BARS = 400;
+const H1_REQUEST_BARS = 400;
+
+function maxBarsFor(tf: SeriesTimeframe): number {
+  return tf === 'H1' ? MAX_H1_BARS : MAX_BARS;
+}
 
 const quotes = new Map<PairKey, QuoteState>();
 const seriesStore = new Map<string, Map<number, RawCandle>>(); // key `${pair}:${tf}` -> time -> bar
@@ -112,13 +126,15 @@ let wsReconnectTimer: NodeJS.Timeout | null = null;
 let wsHeartbeatTimer: NodeJS.Timeout | null = null;
 let wsConnected = false;
 
-const SERIES_META: Array<{ key: string; pair: PairKey; tf: TimeframeKey; chartSession: string; seriesId: string; symId: string }> = [
+const SERIES_META: Array<{ key: string; pair: PairKey; tf: SeriesTimeframe; chartSession: string; seriesId: string; symId: string }> = [
   { key: 'XAUUSD:M1', pair: 'XAUUSD', tf: 'M1', chartSession: 'cs_xau_1', seriesId: 'sds_xau_1', symId: 'sym_xau_1' },
   { key: 'XAUUSD:M5', pair: 'XAUUSD', tf: 'M5', chartSession: 'cs_xau_5', seriesId: 'sds_xau_5', symId: 'sym_xau_5' },
   { key: 'XAUUSD:M15', pair: 'XAUUSD', tf: 'M15', chartSession: 'cs_xau_15', seriesId: 'sds_xau_15', symId: 'sym_xau_15' },
+  { key: 'XAUUSD:H1', pair: 'XAUUSD', tf: 'H1', chartSession: 'cs_xau_60', seriesId: 'sds_xau_60', symId: 'sym_xau_60' },
   { key: 'WTI:M1', pair: 'WTI', tf: 'M1', chartSession: 'cs_wti_1', seriesId: 'sds_wti_1', symId: 'sym_wti_1' },
   { key: 'WTI:M5', pair: 'WTI', tf: 'M5', chartSession: 'cs_wti_5', seriesId: 'sds_wti_5', symId: 'sym_wti_5' },
   { key: 'WTI:M15', pair: 'WTI', tf: 'M15', chartSession: 'cs_wti_15', seriesId: 'sds_wti_15', symId: 'sym_wti_15' },
+  { key: 'WTI:H1', pair: 'WTI', tf: 'H1', chartSession: 'cs_wti_60', seriesId: 'sds_wti_60', symId: 'sym_wti_60' },
 ];
 
 for (const meta of SERIES_META) {
@@ -132,7 +148,7 @@ function sendTvPacket(ws: WebSocket, method: string, params: unknown[]) {
   ws.send(`~m~${payload.length}~m~${payload}`);
 }
 
-function upsertBar(metaKey: string, pair: PairKey, raw: number[]) {
+function upsertBar(metaKey: string, pair: PairKey, raw: number[], maxBars: number = MAX_BARS) {
   if (!Array.isArray(raw) || raw.length < 5) return;
   const [time, open, high, low, close, volume = 0] = raw;
   if (
@@ -157,9 +173,9 @@ function upsertBar(metaKey: string, pair: PairKey, raw: number[]) {
   });
 
   // Trim old bars smoothly
-  if (map.size > MAX_BARS + 20) {
+  if (map.size > maxBars + 20) {
     const keys = Array.from(map.keys()).sort((a, b) => a - b);
-    const removeCount = keys.length - MAX_BARS;
+    const removeCount = keys.length - maxBars;
     for (let i = 0; i < removeCount; i++) {
       map.delete(keys[i]);
     }
@@ -198,11 +214,30 @@ function applyLiveQuoteToBars(pair: PairKey, lp: number) {
   }
 }
 
-function getSortedCandles(pair: PairKey, tf: TimeframeKey): RawCandle[] {
+function getSortedCandles(pair: PairKey, tf: SeriesTimeframe): RawCandle[] {
   const map = seriesStore.get(`${pair}:${tf}`);
   if (!map || map.size === 0) return [];
   const sorted = Array.from(map.values()).sort((a, b) => a.time - b.time);
-  return sorted.slice(-MAX_BARS);
+  return sorted.slice(-maxBarsFor(tf));
+}
+
+/** Live H1 close-line swing BO direction from CLOSED H1 bars only (null = belum ada / data belum cukup). */
+function getLiveH1Direction(pair: PairKey): SetupDirection | null {
+  const h1 = getSortedCandles(pair, 'H1');
+  if (h1.length < 20) return null;
+  return computeH1Direction(h1, pair, Math.floor(Date.now() / 1000));
+}
+
+function getClosedH1BarCount(pair: PairKey): number {
+  return getClosedH1Candles(getSortedCandles(pair, 'H1'), Math.floor(Date.now() / 1000)).length;
+}
+
+function getH1DirectionSnapshot(): Record<PairKey, SetupDirection | null> {
+  return { XAUUSD: getLiveH1Direction('XAUUSD'), WTI: getLiveH1Direction('WTI') };
+}
+
+function getH1ClosedBarsSnapshot(): Record<PairKey, number> {
+  return { XAUUSD: getClosedH1BarCount('XAUUSD'), WTI: getClosedH1BarCount('WTI') };
 }
 
 function handleQuotePacket(symbolName: string, values: Record<string, any>) {
@@ -302,7 +337,7 @@ function connectTradingViewStream() {
           's1',
           meta.symId,
           TV_RES[meta.tf],
-          MAX_BARS,
+          meta.tf === 'H1' ? H1_REQUEST_BARS : MAX_BARS,
           '',
         ]);
       }
@@ -340,7 +375,7 @@ function connectTradingViewStream() {
             if (Array.isArray(items)) {
               for (const item of items) {
                 if (item?.v) {
-                  upsertBar(meta.key, meta.pair, item.v);
+                  upsertBar(meta.key, meta.pair, item.v, maxBarsFor(meta.tf));
                 }
               }
             }
@@ -800,12 +835,14 @@ function buildTelegramSetupMessage(setup: FtrSetup): string {
     ``,
     `<b>Instrumen:</b> ${e(pairLabel)}`,
     `<b>Arah:</b> ${dirEmoji} ${e(setup.direction)} (${e(setup.pattern)})`,
+    `<b>Arah H1:</b> ${e(setup.h1Direction ?? setup.direction)}`,
     `<b>Tahap Risiko:</b> ${riskEmoji} ${e(riskLabel)}`,
     `<b>Status:</b> ${e(statusLabel)}`,
     ``,
     `<b>Zon Entry:</b> ${e(formatPrice(setup.pair, setup.zoneLow))} – ${e(formatPrice(setup.pair, setup.zoneHigh))}`,
     `<b>Entry:</b> ${e(formatPrice(setup.pair, setup.entryPrice))}`,
     `<b>SL:</b> ${e(formatPrice(setup.pair, setup.stopLoss))} (-${setup.riskPips.toFixed(1)} pips)`,
+    `<b>BE:</b> Bila untung +50 pip, SL dialih ke entry ${e(formatPrice(setup.pair, setup.entryPrice))}`,
     `<b>TP:</b> ${e(formatPrice(setup.pair, setup.takeProfit))} (+${setup.rewardPips.toFixed(1)} pips)`,
     `<b>R:R:</b> 1:${setup.riskReward.toFixed(2)}`,
   ].join('\n');
@@ -816,18 +853,67 @@ function buildTelegramOutcomeMessage(record: ClosedSetupRecord): string {
   const tier = record.riskTier ?? getRiskTierForTimeframe(record.timeframe);
   const riskLabel = record.riskLabel ?? getRiskLabelForTimeframe(record.timeframe);
   const isWin = record.outcome === 'WIN';
-  const header = isWin ? '✅ <b>TP Tercapai · FTR Signal Desk</b>' : '❌ <b>SL Terkena · FTR Signal Desk</b>';
+  const header =
+    record.outcome === 'BE'
+      ? '⚖️ <b>Tutup BE (0p) · FTR Signal Desk</b>'
+      : isWin
+        ? '✅ <b>TP Tercapai · FTR Signal Desk</b>'
+        : '❌ <b>SL Terkena · FTR Signal Desk</b>';
   const e = escapeTelegramHtml;
 
-  return [
+  const lines = [
     header,
     ``,
     `<b>Instrumen:</b> ${e(pairLabel)}`,
     `<b>Arah:</b> ${e(record.direction)} (${e(record.pattern)})`,
     `<b>Tahap Risiko:</b> ${e(riskLabel)}`,
-    `<b>Keputusan:</b> ${e(formatPips(record.pips))}`,
+    `<b>Keputusan:</b> ${record.outcome === 'BE' ? 'BE · 0.0 pips' : e(formatPips(record.pips))}`,
     `<b>Entry → Tutup:</b> ${e(formatPrice(record.pair, record.entryPrice))} → ${e(formatPrice(record.pair, record.closePrice))}`,
+  ];
+  if (record.outcome === 'BE') {
+    lines.push(`<b>Nota:</b> Harga kembali ke entry selepas BE +50 pip aktif. Tiada rugi.`);
+  }
+  return lines.join('\n');
+}
+
+function buildTelegramBreakevenMessage(setup: FtrSetup): string {
+  const pairLabel = setup.pair === 'XAUUSD' ? 'XAU/USD' : 'WTI';
+  const dirEmoji = setup.direction === 'BUY' ? '🟢' : '🔴';
+  const tier = setup.riskTier ?? getRiskTierForTimeframe(setup.timeframe);
+  const riskEmoji = tier === 'high' ? '🔥' : '🛡️';
+  const riskLabel = setup.riskLabel ?? getRiskLabelForTimeframe(setup.timeframe);
+  const e = escapeTelegramHtml;
+  return [
+    `🛡️ <b>BE Aktif (+50p) · FTR Signal Desk</b>`,
+    ``,
+    `<b>Instrumen:</b> ${e(pairLabel)}`,
+    `<b>Tahap Risiko:</b> ${riskEmoji} ${e(riskLabel)}`,
+    `<b>Arah:</b> ${dirEmoji} ${e(setup.direction)} (${e(setup.pattern)})`,
+    `<b>Entry:</b> ${e(formatPrice(setup.pair, setup.entryPrice))}`,
+    `<b>SL Baru (BE):</b> ${e(formatPrice(setup.pair, setup.entryPrice))} (entry)`,
+    `<b>SL Asal:</b> ${e(formatPrice(setup.pair, setup.stopLoss))}`,
+    `<b>TP Asal:</b> ${e(formatPrice(setup.pair, setup.takeProfit))} (+${setup.rewardPips.toFixed(1)} pips)`,
   ].join('\n');
+}
+
+async function notifyTelegramBreakeven(setup: FtrSetup): Promise<boolean> {
+  if (!TELEGRAM_CONFIGURED) return false;
+  const tier = setup.riskTier ?? getRiskTierForTimeframe(setup.timeframe);
+  if (!telegramTiers[tier]) return false;
+  const key = `${setup.id}:be-armed`;
+  if (telegramSentIds.has(key) || telegramInFlightIds.has(key)) return false;
+
+  telegramInFlightIds.add(key);
+  try {
+    const res = await sendTelegramMessage(buildTelegramBreakevenMessage(setup));
+    if (res.ok) {
+      rememberTelegramSentId(key);
+      return true;
+    }
+    return false;
+  } finally {
+    telegramInFlightIds.delete(key);
+  }
 }
 
 async function notifyTelegramSetup(setup: FtrSetup): Promise<boolean> {
@@ -851,7 +937,7 @@ async function notifyTelegramSetup(setup: FtrSetup): Promise<boolean> {
 
 async function notifyTelegramOutcome(record: ClosedSetupRecord): Promise<boolean> {
   if (!TELEGRAM_CONFIGURED) return false;
-  if (record.outcome !== 'WIN' && record.outcome !== 'LOSS') return false;
+  if (record.outcome !== 'WIN' && record.outcome !== 'LOSS' && record.outcome !== 'BE') return false;
   const tier = record.riskTier ?? getRiskTierForTimeframe(record.timeframe);
   if (!telegramTiers[tier]) return false;
   const key = `${record.id}:outcome:${record.outcome}`;
@@ -906,6 +992,8 @@ async function runServerFtrScan(): Promise<void> {
           livePrice: quote.price,
         };
 
+        const h1Direction = getLiveH1Direction(pair);
+
         if (!slot.lockedSetup) {
           const fresh = detectFreshFtrSetup(
             pair,
@@ -915,7 +1003,10 @@ async function runServerFtrScan(): Promise<void> {
             slot.lastScannedCandleTime,
             detectOptions,
           );
-          if (fresh) {
+          // H1 direction filter (24h, no time filter): lock only when aligned with H1.
+          // Counter-H1 / H1-null candidates are NOT marked used, so they can lock later if H1 aligns.
+          if (fresh && isSetupAlignedWithH1(fresh.direction, h1Direction)) {
+            fresh.h1Direction = h1Direction ?? fresh.direction;
             rememberUsedSetup(slotKey, fresh);
             serverFtrState.slots[slotKey] = {
               lockedSetup: fresh,
@@ -933,6 +1024,7 @@ async function runServerFtrScan(): Promise<void> {
             }
           }
         } else {
+          const wasBeArmed = Boolean(slot.lockedSetup.beArmed);
           const res = advanceLockedSetup(slot.lockedSetup, quote.price, nowIso);
           if (res.changed) {
             dirty = true;
@@ -944,12 +1036,17 @@ async function runServerFtrScan(): Promise<void> {
 
               // Watermark = last CLOSED candle, so breakouts confirmed on later closed bars
               // can still be detected (the forming candle's timestamp would block them all).
-              const nextFresh = detectFreshFtrSetup(pair, tf, candles, nowIso, lastClosedCandleTime, {
+              const candidate = detectFreshFtrSetup(pair, tf, candles, nowIso, lastClosedCandleTime, {
                 ...detectOptions,
                 usedSetupIds: serverFtrState.usedSetups[slotKey].ids,
                 usedZoneKeys: serverFtrState.usedSetups[slotKey].zones,
               });
-              if (nextFresh) rememberUsedSetup(slotKey, nextFresh);
+              const nextFresh =
+                candidate && isSetupAlignedWithH1(candidate.direction, h1Direction) ? candidate : null;
+              if (nextFresh) {
+                nextFresh.h1Direction = h1Direction ?? nextFresh.direction;
+                rememberUsedSetup(slotKey, nextFresh);
+              }
               serverFtrState.slots[slotKey] = {
                 lockedSetup: nextFresh,
                 lastScannedCandleTime: lastClosedCandleTime,
@@ -962,6 +1059,9 @@ async function runServerFtrScan(): Promise<void> {
                 ...slot,
                 lockedSetup: res.nextSetup,
               };
+              if (res.nextSetup.beArmed && !wasBeArmed) {
+                void notifyTelegramBreakeven(res.nextSetup);
+              }
             }
           }
         }
@@ -1001,6 +1101,8 @@ async function startServer() {
       wsConnected,
       xauBars: getSortedCandles('XAUUSD', 'M5').length,
       wtiBars: getSortedCandles('WTI', 'M5').length,
+      h1ClosedBars: getH1ClosedBarsSnapshot(),
+      h1Direction: getH1DirectionSnapshot(),
       time: new Date().toISOString(),
     });
   });
@@ -1022,6 +1124,12 @@ async function startServer() {
       xauLive,
       wtiLive,
       updatedAt: Date.now(),
+      h1Direction: getH1DirectionSnapshot(),
+      h1ClosedBars: getH1ClosedBarsSnapshot(),
+      h1Bars: {
+        XAUUSD: getSortedCandles('XAUUSD', 'H1').length,
+        WTI: getSortedCandles('WTI', 'H1').length,
+      },
     };
     res.setHeader('Cache-Control', 'no-store');
     res.json(status);
@@ -1029,7 +1137,11 @@ async function startServer() {
 
   app.get('/api/ftr/state', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json(serverFtrState);
+    res.json({
+      ...serverFtrState,
+      h1Direction: getH1DirectionSnapshot(),
+      h1ClosedBars: getH1ClosedBarsSnapshot(),
+    });
   });
 
   app.get('/api/telegram/status', (_req: Request, res: Response) => {

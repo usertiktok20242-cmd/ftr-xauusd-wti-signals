@@ -444,6 +444,8 @@ export interface AdvanceResult {
   nextSetup: FtrSetup | null;
   closedRecord: ClosedSetupRecord | null;
   changed: boolean;
+  /** True when this step armed breakeven (+50 pips) for the first time. */
+  beJustArmed?: boolean;
 }
 
 /**
@@ -518,7 +520,76 @@ export function advanceLockedSetup(
     }
   }
 
-  // Step 2: Active setup — check ONLY Stop Loss or Take Profit
+  // Step 2: Active setup — check Stop Loss / Take Profit, with BE (+50 pips) management.
+  const baseRecord = {
+    id: current.id,
+    pair: current.pair,
+    timeframe: current.timeframe,
+    riskTier: current.riskTier ?? getRiskTierForTimeframe(current.timeframe),
+    riskLabel: current.riskLabel ?? getRiskLabelForTimeframe(current.timeframe),
+    direction: current.direction,
+    pattern: current.pattern,
+    entryPrice: current.entryPrice,
+    stopLoss: current.stopLoss,
+    takeProfit: current.takeProfit,
+    riskReward: current.riskReward,
+    openedAt: current.enteredAt ?? current.createdAt,
+    closedAt: nowIso,
+  };
+
+  const isBuy = current.direction === 'BUY';
+  let beJustArmed = false;
+
+  if (!current.beArmed) {
+    const favourablePips = priceDiffToPips(
+      current.pair,
+      isBuy ? livePrice - current.entryPrice : current.entryPrice - livePrice,
+    );
+    if (favourablePips >= BE_TRIGGER_PIPS - 1e-9) {
+      const armedAt = Date.parse(nowIso);
+      current = {
+        ...current,
+        beArmed: true,
+        beArmedAt: Number.isFinite(armedAt) ? armedAt : Date.now(),
+      };
+      beJustArmed = true;
+      changed = true;
+    }
+  }
+
+  if (current.beArmed) {
+    // SL is now at entry: a return to entry closes at BE (0 pips); TP stays the original TP.
+    const backToEntry = isBuy ? livePrice <= current.entryPrice : livePrice >= current.entryPrice;
+    const hitTpAfterBe = isBuy ? livePrice >= current.takeProfit : livePrice <= current.takeProfit;
+    if (backToEntry) {
+      return {
+        nextSetup: null,
+        closedRecord: {
+          ...baseRecord,
+          closePrice: current.entryPrice,
+          outcome: 'BE',
+          pips: 0,
+          beArmed: true,
+        },
+        changed: true,
+      };
+    }
+    if (hitTpAfterBe) {
+      return {
+        nextSetup: null,
+        closedRecord: {
+          ...baseRecord,
+          closePrice: current.takeProfit,
+          outcome: 'WIN',
+          pips: Math.abs(current.rewardPips),
+          beArmed: true,
+        },
+        changed: true,
+      };
+    }
+    return { nextSetup: current, closedRecord: null, changed, beJustArmed };
+  }
+
   const hitSl =
     current.direction === 'BUY'
       ? livePrice <= current.stopLoss
@@ -532,22 +603,10 @@ export function advanceLockedSetup(
     return {
       nextSetup: null,
       closedRecord: {
-        id: current.id,
-        pair: current.pair,
-        timeframe: current.timeframe,
-        riskTier: current.riskTier ?? getRiskTierForTimeframe(current.timeframe),
-        riskLabel: current.riskLabel ?? getRiskLabelForTimeframe(current.timeframe),
-        direction: current.direction,
-        pattern: current.pattern,
-        entryPrice: current.entryPrice,
-        stopLoss: current.stopLoss,
-        takeProfit: current.takeProfit,
+        ...baseRecord,
         closePrice: current.stopLoss,
         outcome: 'LOSS',
         pips: -Math.abs(current.riskPips),
-        riskReward: current.riskReward,
-        openedAt: current.enteredAt ?? current.createdAt,
-        closedAt: nowIso,
       },
       changed: true,
     };
@@ -557,22 +616,10 @@ export function advanceLockedSetup(
     return {
       nextSetup: null,
       closedRecord: {
-        id: current.id,
-        pair: current.pair,
-        timeframe: current.timeframe,
-        riskTier: current.riskTier ?? getRiskTierForTimeframe(current.timeframe),
-        riskLabel: current.riskLabel ?? getRiskLabelForTimeframe(current.timeframe),
-        direction: current.direction,
-        pattern: current.pattern,
-        entryPrice: current.entryPrice,
-        stopLoss: current.stopLoss,
-        takeProfit: current.takeProfit,
+        ...baseRecord,
         closePrice: current.takeProfit,
         outcome: 'WIN',
         pips: Math.abs(current.rewardPips),
-        riskReward: current.riskReward,
-        openedAt: current.enteredAt ?? current.createdAt,
-        closedAt: nowIso,
       },
       changed: true,
     };
@@ -649,10 +696,12 @@ export function calculateWinrateStats(
 
   let dailyWins = 0;
   let dailyLosses = 0;
+  let dailyBreakevens = 0;
   let dailyPips = 0;
 
   let monthlyWins = 0;
   let monthlyLosses = 0;
+  let monthlyBreakevens = 0;
   let monthlyPips = 0;
 
   let totalPipsWin = 0;
@@ -672,12 +721,14 @@ export function calculateWinrateStats(
     if (recDay === dayKey) {
       if (rec.outcome === 'WIN') dailyWins += 1;
       if (rec.outcome === 'LOSS') dailyLosses += 1;
+      if (rec.outcome === 'BE') dailyBreakevens += 1;
       dailyPips += rec.pips;
     }
 
     if (recMonth === monthKey) {
       if (rec.outcome === 'WIN') monthlyWins += 1;
       if (rec.outcome === 'LOSS') monthlyLosses += 1;
+      if (rec.outcome === 'BE') monthlyBreakevens += 1;
       monthlyPips += rec.pips;
     }
   }
@@ -691,11 +742,13 @@ export function calculateWinrateStats(
     dailyLosses,
     dailyWinrate: dailyTotal > 0 ? Number(((dailyWins / dailyTotal) * 100).toFixed(1)) : 0,
     dailyPips: Number(dailyPips.toFixed(1)),
+    dailyBreakevens,
     monthlyTotal,
     monthlyWins,
     monthlyLosses,
     monthlyWinrate: monthlyTotal > 0 ? Number(((monthlyWins / monthlyTotal) * 100).toFixed(1)) : 0,
     monthlyPips: Number(monthlyPips.toFixed(1)),
+    monthlyBreakevens,
     totalPipsWin: Number(totalPipsWin.toFixed(1)),
     totalNetPips: Number(totalNetPips.toFixed(1)),
   };
@@ -835,3 +888,155 @@ export function createSeedState(now: Date = new Date()): AppPersistedState {
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// H1 Close-Line Swing BO Direction (verified backtest rule: H1 direction filter)
+// Port of Bonker analyzeTimeframe(H1): direction = latest decisive close-line
+// swing BO on CLOSED H1 bars (close beyond tip-area wick by 5 pips), using the
+// same 350-bar window and 2-decimal rounding as the backtest reference.
+// ---------------------------------------------------------------------------
+
+export type H1Direction = SetupDirection | null;
+
+export const H1_SECONDS = 3600;
+export const H1_DIRECTION_WINDOW = 350;
+const H1_PIVOT_NEIGHBORHOOD = 2;
+const H1_DECISIVE_BO_PIPS = 5;
+
+export const BE_TRIGGER_PIPS = 50;
+
+interface H1Bar {
+  high: number;
+  low: number;
+  close: number;
+}
+
+function round2(x: number): number {
+  return Math.round(x * 100) / 100;
+}
+
+function h1NeighborhoodWick(
+  candles: readonly H1Bar[],
+  centerIdx: number,
+  type: 'R' | 'S',
+  maxIdxInclusive: number,
+): number {
+  const lo = Math.max(0, centerIdx - H1_PIVOT_NEIGHBORHOOD);
+  const hi = Math.min(candles.length - 1, maxIdxInclusive, centerIdx + H1_PIVOT_NEIGHBORHOOD);
+  if (type === 'R') {
+    let highest = candles[centerIdx].high;
+    for (let k = lo; k <= hi; k++) if (candles[k].high > highest) highest = candles[k].high;
+    return highest;
+  }
+  let lowest = candles[centerIdx].low;
+  for (let k = lo; k <= hi; k++) if (candles[k].low < lowest) lowest = candles[k].low;
+  return lowest;
+}
+
+interface H1Pivot {
+  index: number;
+  type: 'R' | 'S';
+}
+
+function detectH1CloseLinePivots(candles: readonly H1Bar[]): H1Pivot[] {
+  if (candles.length < 3) return [];
+  const pivots: H1Pivot[] = [];
+  let slope: -1 | 0 | 1 = 0;
+  let extremeIdx = 0;
+
+  for (let i = 1; i < candles.length; i++) {
+    const diff = candles[i].close - candles[i - 1].close;
+    if (Math.abs(diff) < 1e-9) continue;
+    const stepDir: -1 | 1 = diff > 0 ? 1 : -1;
+    if (slope === 0) {
+      slope = stepDir;
+      extremeIdx = i;
+      continue;
+    }
+    if (stepDir === slope) {
+      extremeIdx = i;
+    } else {
+      pivots.push({ index: extremeIdx, type: slope === 1 ? 'R' : 'S' });
+      slope = stepDir;
+      extremeIdx = i;
+    }
+  }
+  return pivots;
+}
+
+/**
+ * Returns only CLOSED H1 bars (bar open time + 1h <= nowSec), oldest first.
+ */
+export function getClosedH1Candles(candles: readonly Candle[], nowSec: number = Math.floor(Date.now() / 1000)): Candle[] {
+  return candles
+    .filter((c) => Number.isFinite(c.time) && c.time + H1_SECONDS <= nowSec)
+    .slice()
+    .sort((a, b) => a.time - b.time);
+}
+
+/**
+ * Strictly causal H1 direction: direction of the latest decisive close-line swing
+ * breakout on CLOSED H1 candles. Returns null when no decisive H1 BO exists yet.
+ */
+export function computeH1Direction(
+  h1Candles: readonly Candle[],
+  pair: PairKey,
+  nowSec: number = Math.floor(Date.now() / 1000),
+): H1Direction {
+  const closed = getClosedH1Candles(h1Candles, nowSec).slice(-H1_DIRECTION_WINDOW);
+  const bars: H1Bar[] = closed.map((c) => ({ high: round2(c.high), low: round2(c.low), close: round2(c.close) }));
+  const pivots = detectH1CloseLinePivots(bars);
+  if (bars.length < 3 || pivots.length < 2) return null;
+
+  const pip = getPipSize(pair);
+  const decisiveMargin = pip * H1_DECISIVE_BO_PIPS - 1e-9;
+
+  let latestR: H1Pivot | null = null;
+  let latestS: H1Pivot | null = null;
+  let pivotCursor = 0;
+  const brokenR = new Set<number>();
+  const brokenS = new Set<number>();
+  let direction: H1Direction = null;
+
+  for (let i = 0; i < bars.length; i++) {
+    while (pivotCursor < pivots.length && pivots[pivotCursor].index < i - 1) {
+      const p = pivots[pivotCursor];
+      if (p.type === 'R') latestR = p;
+      else latestS = p;
+      pivotCursor++;
+    }
+    const close = bars[i].close;
+
+    if (latestR && !brokenR.has(latestR.index) && latestS) {
+      const rTipWick = h1NeighborhoodWick(bars, latestR.index, 'R', i - 1);
+      if (close >= rTipWick + decisiveMargin) {
+        direction = 'BUY';
+        brokenR.add(latestR.index);
+      }
+    }
+
+    if (latestS && !brokenS.has(latestS.index) && latestR) {
+      const sTipWick = h1NeighborhoodWick(bars, latestS.index, 'S', i - 1);
+      if (close <= sTipWick - decisiveMargin) {
+        direction = 'SELL';
+        brokenS.add(latestS.index);
+      }
+    }
+  }
+
+  return direction;
+}
+
+/**
+ * H1 direction filter: a new FTR setup may lock only when its direction equals
+ * the H1 direction. If H1 is null, wait (no lock).
+ */
+export function isSetupAlignedWithH1(direction: SetupDirection, h1Direction: H1Direction): boolean {
+  return h1Direction !== null && direction === h1Direction;
+}
+
+/** Effective stop: entry price once BE (+50 pips) is armed, otherwise the original SL. */
+export function getEffectiveStopLoss(setup: Pick<FtrSetup, 'beArmed' | 'entryPrice' | 'stopLoss'>): number {
+  return setup.beArmed ? setup.entryPrice : setup.stopLoss;
+}
+

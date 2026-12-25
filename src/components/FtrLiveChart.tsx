@@ -213,7 +213,7 @@ export function FtrLiveChart({
       const yZoneTop = priceToY(setup.zoneHigh);
       const yZoneBottom = priceToY(setup.zoneLow);
       const yEntry = priceToY(setup.entryPrice);
-      const ySl = priceToY(setup.stopLoss);
+      const ySl = priceToY(setup.beArmed ? setup.entryPrice : setup.stopLoss);
       const yTp = priceToY(setup.takeProfit);
       const ySnr = priceToY(setup.snrLevel);
 
@@ -305,7 +305,7 @@ export function FtrLiveChart({
 
       axisTags.push(
         { y: yTp, label: `TP ${formatPrice(pair, setup.takeProfit)}`, bg: TP_COLOR, priority: 2 },
-        { y: ySl, label: `SL ${formatPrice(pair, setup.stopLoss)}`, bg: SL_COLOR, priority: 2 },
+        { y: ySl, label: `${setup.beArmed ? 'SL (BE)' : 'SL'} ${formatPrice(pair, setup.beArmed ? setup.entryPrice : setup.stopLoss)}`, bg: SL_COLOR, priority: 2 },
         { y: yEntry, label: `E ${formatPrice(pair, setup.entryPrice)}`, bg: '#334155', priority: 1 },
       );
     }

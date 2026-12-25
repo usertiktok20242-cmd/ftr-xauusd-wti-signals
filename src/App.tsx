@@ -24,6 +24,7 @@ import type {
   RiskTier,
   ScannerTimeframe,
   ServerFtrState,
+  SetupDirection,
   TelegramStatus,
   TimeframeKey,
 } from './lib/types';
@@ -98,6 +99,10 @@ export default function App() {
   const [persisted, setPersisted] = useState<AppPersistedState>(() => loadPersistedState());
   const [runtime, setRuntime] = useState<Record<PairKey, PairRuntime>>(INITIAL_RUNTIME);
   const [tgStatus, setTgStatus] = useState<TelegramStatus | null>(null);
+  const [h1Directions, setH1Directions] = useState<Record<PairKey, SetupDirection | null>>({
+    XAUUSD: null,
+    WTI: null,
+  });
   const [tgMenuOpen, setTgMenuOpen] = useState(false);
   const [tgBusy, setTgBusy] = useState(false);
 
@@ -122,6 +127,12 @@ export default function App() {
       const res = await fetch('/api/ftr/state', { cache: 'no-store' });
       if (!res.ok) return;
       const data = (await res.json()) as ServerFtrState;
+      if (data.h1Direction) {
+        setH1Directions({
+          XAUUSD: data.h1Direction.XAUUSD ?? null,
+          WTI: data.h1Direction.WTI ?? null,
+        });
+      }
       setPersisted((prev) => ({
         ...prev,
         slots: data.slots ?? prev.slots,
@@ -549,6 +560,34 @@ export default function App() {
           </div>
         </div>
 
+        <section
+          aria-label="Arah H1 semasa"
+          className="flex flex-wrap items-center gap-2 bg-white border border-[#E4E7EC] rounded-lg px-4 py-2.5"
+          data-testid="h1-direction-strip"
+        >
+          <span className="text-[12px] font-medium text-[#475569]">Tapisan Arah H1 · 24 jam</span>
+          {(['XAUUSD', 'WTI'] as PairKey[]).map((key) => {
+            const dir = h1Directions[key];
+            return (
+              <span
+                key={key}
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold border ${
+                  dir === 'BUY'
+                    ? 'bg-[#0A0A0A] text-white border-[#0A0A0A]'
+                    : dir === 'SELL'
+                      ? 'bg-[#FDF2F8] text-[#BE185D] border-[#FBCFE8]'
+                      : 'bg-[#F1F5F9] text-[#64748B] border-[#E2E8F0]'
+                }`}
+              >
+                {key} · Arah H1: {dir ?? 'Menunggu'}
+              </span>
+            );
+          })}
+          <span className="text-[11.5px] text-[#64748B]">
+            Setup baru hanya dikunci searah H1 · BE bila +50 pip
+          </span>
+        </section>
+
         {/* Dual-Tier Setup Overview Strip for Active Pair (M5 High Risk & M15 Low Risk) */}
         <section
           aria-label="Ringkasan Setup M5 High Risk dan M15 Low Risk"
@@ -583,7 +622,9 @@ export default function App() {
                   <span className="text-[11.5px] text-[#64748B] font-mono">
                     {card.setup
                       ? card.setup.status === 'ACTIVE'
-                        ? 'FTB Aktif'
+                        ? card.setup.beArmed
+                          ? 'BE +50p Aktif'
+                          : 'FTB Aktif'
                         : 'Menunggu FTB'
                       : 'Mengimbas...'}
                   </span>
@@ -602,7 +643,10 @@ export default function App() {
                     </div>
                     <div className="text-[12px] font-mono tabular-nums text-[#334155]">
                       Entry {formatPrice(card.setup.pair, card.setup.entryPrice)} · SL{' '}
-                      {formatPrice(card.setup.pair, card.setup.stopLoss)} · TP{' '}
+                      {card.setup.beArmed
+                        ? `${formatPrice(card.setup.pair, card.setup.entryPrice)} (BE)`
+                        : formatPrice(card.setup.pair, card.setup.stopLoss)}{' '}
+                      · TP{' '}
                       {formatPrice(card.setup.pair, card.setup.takeProfit)}
                     </div>
                   </div>
@@ -656,6 +700,7 @@ export default function App() {
               </span>
               <span className="text-[12px] font-mono tabular-nums text-[#64748B] whitespace-nowrap">
                 {statsAll.dailyWins}W / {statsAll.dailyLosses}L
+                {(statsAll.dailyBreakevens ?? 0) > 0 ? ` / ${statsAll.dailyBreakevens}BE` : ''}
               </span>
             </div>
           </div>
@@ -671,6 +716,7 @@ export default function App() {
               </span>
               <span className="text-[12px] font-mono tabular-nums text-[#64748B] whitespace-nowrap">
                 {statsAll.monthlyWins}W / {statsAll.monthlyLosses}L
+                {(statsAll.monthlyBreakevens ?? 0) > 0 ? ` / ${statsAll.monthlyBreakevens}BE` : ''}
               </span>
             </div>
           </div>
@@ -706,7 +752,11 @@ export default function App() {
                     {activeSetup.direction} {activeSetup.pattern}
                   </span>
                   <span className="text-[12px] text-[#64748B] whitespace-nowrap">
-                    {activeSetup.status === 'ACTIVE' ? 'Aktif' : 'Tunggu FTB'}
+                    {activeSetup.status === 'ACTIVE'
+                      ? activeSetup.beArmed
+                        ? 'BE +50p Aktif'
+                        : 'Aktif'
+                      : 'Tunggu FTB'}
                   </span>
                 </>
               ) : (
@@ -743,6 +793,7 @@ export default function App() {
                   setup={activeSetup}
                   riskConfig={persisted.riskConfig}
                   onChangeRisk={handleRiskChange}
+                  h1Direction={h1Directions[pair]}
                 />
               </div>
             </div>

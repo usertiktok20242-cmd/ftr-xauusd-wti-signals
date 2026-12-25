@@ -41,7 +41,7 @@ export function HistoryTable({
             Sejarah 5 Setup Terkini
           </h2>
           <p className="text-[12px] text-[#64748B]">
-            Setup dikunci direkod secara automatik selepas menyentuh SL atau TP.
+            Setup dikunci direkod secara automatik selepas TP, SL atau tutup BE (SL di entry selepas +50 pip).
           </p>
         </div>
 
@@ -79,6 +79,7 @@ export function HistoryTable({
               <span className="font-medium text-[#0F172A]">Prestasi Harian</span>
               <span className="font-mono tabular-nums text-[#0F172A] font-semibold">
                 {stats.dailyWinrate.toFixed(1)}% · {stats.dailyWins}W / {stats.dailyLosses}L
+                {(stats.dailyBreakevens ?? 0) > 0 ? ` / ${stats.dailyBreakevens}BE` : ''}
               </span>
             </div>
             <div className="h-2.5 w-full bg-[#E2E8F0] rounded-full overflow-hidden">
@@ -97,6 +98,7 @@ export function HistoryTable({
               <span className="font-medium text-[#0F172A]">Prestasi Bulanan</span>
               <span className="font-mono tabular-nums text-[#0F172A] font-semibold">
                 {stats.monthlyWinrate.toFixed(1)}% · {stats.monthlyWins}W / {stats.monthlyLosses}L
+                {(stats.monthlyBreakevens ?? 0) > 0 ? ` / ${stats.monthlyBreakevens}BE` : ''}
               </span>
             </div>
             <div className="h-2.5 w-full bg-[#E2E8F0] rounded-full overflow-hidden">
@@ -138,6 +140,7 @@ export function HistoryTable({
                 const tier = row.riskTier ?? getRiskTierForTimeframe(row.timeframe);
                 const riskLabel = row.riskLabel ?? getRiskLabelForTimeframe(row.timeframe);
                 const isLoss = row.outcome === 'LOSS';
+                const isBe = row.outcome === 'BE';
                 return (
                   <tr
                     key={`${row.id}-${row.closedAt}`}
@@ -159,8 +162,12 @@ export function HistoryTable({
                     <td className="px-3 whitespace-nowrap text-right font-mono tabular-nums text-[#334155]">
                       {formatPrice(row.pair, row.entryPrice)}
                     </td>
-                    <td className="px-3 whitespace-nowrap text-right font-mono tabular-nums text-[#DC2626]">
-                      {formatPrice(row.pair, row.stopLoss)}
+                    <td
+                      className={`px-3 whitespace-nowrap text-right font-mono tabular-nums ${
+                        isBe ? 'text-[#1D4ED8]' : 'text-[#DC2626]'
+                      }`}
+                    >
+                      {isBe ? `${formatPrice(row.pair, row.entryPrice)} (BE)` : formatPrice(row.pair, row.stopLoss)}
                     </td>
                     <td className="px-3 whitespace-nowrap text-right font-mono tabular-nums text-[#059669]">
                       {formatPrice(row.pair, row.takeProfit)}
@@ -171,21 +178,29 @@ export function HistoryTable({
                           ? 'text-[#059669]'
                           : isLoss
                             ? 'text-[#DC2626]'
-                            : 'text-[#64748B]'
+                            : isBe
+                              ? 'text-[#1D4ED8]'
+                              : 'text-[#64748B]'
                       }`}
                     >
-                      {row.outcome === 'MISSED_TP' ? '0.0 pips' : formatPips(row.pips)}
+                      {row.outcome === 'MISSED_TP' || isBe ? '0.0 pips' : formatPips(row.pips)}
                     </td>
                     <td
-                      className={`px-3 whitespace-nowrap font-medium ${
-                        isWin
-                          ? 'text-[#059669]'
-                          : isLoss
-                            ? 'text-[#DC2626]'
-                            : 'text-[#64748B]'
-                      }`}
+                      className="px-3 whitespace-nowrap font-medium"
                     >
-                      {isWin ? 'TP (Win)' : isLoss ? 'SL (Loss)' : 'Terlepas'}
+                      <span
+                        className={`inline-flex px-2 py-0.5 rounded-full text-[11.5px] font-semibold ${
+                          isWin
+                            ? 'bg-[#ECFDF5] text-[#047857]'
+                            : isLoss
+                              ? 'bg-[#FEF2F2] text-[#DC2626]'
+                              : isBe
+                                ? 'bg-[#EFF6FF] text-[#1D4ED8]'
+                                : 'bg-[#F1F5F9] text-[#64748B]'
+                        }`}
+                      >
+                        {isWin ? 'TP (Win)' : isLoss ? 'SL (Loss)' : isBe ? 'BE (0p)' : 'Terlepas'}
+                      </span>
                     </td>
                     <td className="px-4 whitespace-nowrap text-right font-mono tabular-nums text-[12px] text-[#64748B]">
                       {formatShortDate(row.closedAt)}
