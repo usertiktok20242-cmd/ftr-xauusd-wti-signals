@@ -1,0 +1,6 @@
+{
+  "name": "FTR Signal Desk",
+  "description": "Aplikasi signal forex teknik FTR (Fail To Return) untuk XAUUSD dan WTI dengan carta live, zon FTR non-repaint, sejarah 5 setup, winrate harian dan bulanan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

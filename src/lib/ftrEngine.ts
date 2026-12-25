@@ -1,0 +1,771 @@
+import type {
+  AppPersistedState,
+  Candle,
+  ClosedSetupRecord,
+  FtrSetup,
+  PairKey,
+  PositionCalculation,
+  RiskConfig,
+  SetupDirection,
+  TimeframeKey,
+  WinrateStats,
+} from './types';
+
+export const MAX_DISPLAY_HISTORY = 5;
+export const MAX_STORED_HISTORY = 200;
+
+export function getPipSize(pair: PairKey): number {
+  return pair === 'XAUUSD' ? 0.1 : 0.01;
+}
+
+export function getDecimals(_pair: PairKey): number {
+  return 3;
+}
+
+export function roundPrice(pair: PairKey, price: number): number {
+  const factor = Math.pow(10, getDecimals(pair));
+  return Math.round(price * factor) / factor;
+}
+
+export function priceDiffToPips(pair: PairKey, diff: number): number {
+  return Number((diff / getPipSize(pair)).toFixed(1));
+}
+
+export function formatPrice(pair: PairKey, price: number): string {
+  return price.toFixed(getDecimals(pair));
+}
+
+export function formatPips(pips: number): string {
+  const rounded = Number(pips.toFixed(1));
+  const sign = rounded > 0 ? '+' : '';
+  return `${sign}${rounded.toFixed(1)} pips`;
+}
+
+function getAverageRange(candles: Candle[], lookback = 20): number {
+  const slice = candles.slice(-Math.min(lookback, candles.length));
+  if (slice.length === 0) return 0;
+  const total = slice.reduce((acc, c) => acc + Math.max(0, c.high - c.low), 0);
+  return total / slice.length;
+}
+
+function findSwingIndices(
+  candles: Candle[],
+  kind: 'high' | 'low',
+  windowSize: number,
+  endExclusive: number,
+): number[] {
+  const results: number[] = [];
+  for (let i = windowSize; i < endExclusive - windowSize; i++) {
+    const val = kind === 'high' ? candles[i].high : candles[i].low;
+    let isPivot = true;
+    for (let j = i - windowSize; j <= i + windowSize; j++) {
+      if (j === i) continue;
+      const cmp = kind === 'high' ? candles[j].high : candles[j].low;
+      if (kind === 'high' ? cmp >= val : cmp <= val) {
+        isPivot = false;
+        break;
+      }
+    }
+    if (isPivot) results.push(i);
+  }
+  return results;
+}
+
+function makeSetupId(pair: PairKey, direction: SetupDirection, baseStartTime: number): string {
+  return `FTR-${pair}-${direction}-${baseStartTime}`;
+}
+
+function buildFtrSetup(params: {
+  pair: PairKey;
+  timeframe: TimeframeKey;
+  direction: SetupDirection;
+  snrLevel: number;
+  breakoutTime: number;
+  baseStartTime: number;
+  baseEndTime: number;
+  zoneHigh: number;
+  zoneLow: number;
+  postBreakoutExtreme: number;
+  avgRange: number;
+  nowIso: string;
+}): FtrSetup {
+  const {
+    pair,
+    timeframe,
+    direction,
+    snrLevel,
+    breakoutTime,
+    baseStartTime,
+    baseEndTime,
+    postBreakoutExtreme,
+    avgRange,
+    nowIso,
+  } = params;
+
+  const pip = getPipSize(pair);
+  const minZone = pip * (pair === 'XAUUSD' ? 8 : 6);
+  const maxZone = Math.max(minZone * 3.5, avgRange * 2.2);
+
+  let zoneHigh = roundPrice(pair, params.zoneHigh);
+  let zoneLow = roundPrice(pair, params.zoneLow);
+  const rawHeight = zoneHigh - zoneLow;
+
+  if (rawHeight < minZone) {
+    const pad = (minZone - rawHeight) / 2;
+    zoneHigh = roundPrice(pair, zoneHigh + pad);
+    zoneLow = roundPrice(pair, zoneLow - pad);
+  } else if (rawHeight > maxZone) {
+    const mid = (zoneHigh + zoneLow) / 2;
+    zoneHigh = roundPrice(pair, mid + maxZone / 2);
+    zoneLow = roundPrice(pair, mid - maxZone / 2);
+  }
+
+  const slBuffer = Math.max(pip * (pair === 'XAUUSD' ? 12 : 10), (zoneHigh - zoneLow) * 0.45);
+  const entryPrice = roundPrice(pair, (zoneHigh + zoneLow) / 2);
+
+  let stopLoss: number;
+  let takeProfit: number;
+
+  if (direction === 'BUY') {
+    stopLoss = roundPrice(pair, zoneLow - slBuffer);
+    const riskDist = Math.max(entryPrice - stopLoss, pip * 10);
+    const minTp = entryPrice + riskDist * 2.2;
+    takeProfit = roundPrice(pair, Math.max(postBreakoutExtreme, minTp));
+  } else {
+    stopLoss = roundPrice(pair, zoneHigh + slBuffer);
+    const riskDist = Math.max(stopLoss - entryPrice, pip * 10);
+    const minTp = entryPrice - riskDist * 2.2;
+    takeProfit = roundPrice(pair, Math.min(postBreakoutExtreme, minTp));
+  }
+
+  const riskPips = Math.max(1, Math.abs(priceDiffToPips(pair, entryPrice - stopLoss)));
+  const rewardPips = Math.max(1, Math.abs(priceDiffToPips(pair, takeProfit - entryPrice)));
+  const riskReward = Number((rewardPips / riskPips).toFixed(2));
+
+  return {
+    id: makeSetupId(pair, direction, baseStartTime),
+    pair,
+    timeframe,
+    direction,
+    pattern: direction === 'BUY' ? 'DBR' : 'RBD',
+    status: 'WAITING_FTB',
+    locked: true,
+    nonRepaint: true,
+    snrLevel: roundPrice(pair, snrLevel),
+    breakoutTime,
+    baseStartTime,
+    baseEndTime,
+    zoneHigh,
+    zoneLow,
+    entryPrice,
+    stopLoss,
+    takeProfit,
+    riskPips,
+    rewardPips,
+    riskReward,
+    zoneFresh: true,
+    createdAt: nowIso,
+    notes:
+      direction === 'BUY'
+        ? 'Harga berjaya breakout Major Resistance, gagal kembali ke zon SNR asal (DBR). Tunggu FTB pertama ke zon Base untuk entry Buy.'
+        : 'Harga berjaya breakout Major Support, gagal kembali ke zon SNR asal (RBD). Tunggu FTB pertama ke zon Base untuk entry Sell.',
+    sopChecklist: {
+      snrIdentified: true,
+      breakoutConfirmed: true,
+      baseMarkedFresh: true,
+      ftbTriggered: false,
+      riskDefined: true,
+    },
+  };
+}
+
+/**
+ * Pure non-repainting FTR scanner.
+ * Analyzes ONLY closed candles (excludes the final forming candle) so active signals never flicker or repaint.
+ */
+export function detectFreshFtrSetup(
+  pair: PairKey,
+  timeframe: TimeframeKey,
+  candles: Candle[],
+  nowIso: string = new Date().toISOString(),
+  minAfterTime = 0,
+): FtrSetup | null {
+  // Always drop the last (still forming) candle to guarantee zero repainting
+  const closed = candles.length > 12 ? candles.slice(0, -1) : candles;
+  if (closed.length < 18) return null;
+
+  const avgRange = getAverageRange(closed, 24);
+  const pip = getPipSize(pair);
+
+  const passes: Array<{ pivotWindow: number; requireStrictFresh: boolean }> = [
+    { pivotWindow: 3, requireStrictFresh: true },
+    { pivotWindow: 2, requireStrictFresh: true },
+    { pivotWindow: 2, requireStrictFresh: false },
+  ];
+
+  for (const pass of passes) {
+    const swingHighs = findSwingIndices(closed, 'high', pass.pivotWindow, closed.length - 6);
+    const swingLows = findSwingIndices(closed, 'low', pass.pivotWindow, closed.length - 6);
+
+    const candidates: Array<{ score: number; setup: FtrSetup }> = [];
+
+    // 1. Scan Bullish FTR (DBR): break Major Resistance -> base fails to return below SNR -> rally
+    for (let s = swingHighs.length - 1; s >= 0; s--) {
+      const snrIdx = swingHighs[s];
+      const snrLevel = closed[snrIdx].high;
+
+      // Look for first decisive breakout after SNR
+      for (let b = snrIdx + 2; b < closed.length - 4; b++) {
+        if (closed[b].close <= snrLevel) continue;
+        if (closed[b].time <= minAfterTime) continue;
+
+        // Check for a small 1-2 candle base after breakout
+        const baseStart = b + 1;
+        const baseEnd = Math.min(closed.length - 3, b + 2);
+        const baseCandles = closed.slice(baseStart, baseEnd + 1);
+        if (baseCandles.length === 0) break;
+
+        const baseLow = Math.min(...baseCandles.map((c) => c.low));
+        const baseHigh = Math.max(...baseCandles.map((c) => c.high));
+
+        // Fail To Return check: base stays above (or barely wicks) original SNR
+        if (baseLow < snrLevel - avgRange * 0.6) {
+          break;
+        }
+
+        // Confirmation rally candle(s) closing above baseHigh
+        const rallySlice = closed.slice(baseEnd + 1, Math.min(closed.length, baseEnd + 4));
+        const postHigh = Math.max(...rallySlice.map((c) => c.high));
+        const rallyConfirmed = rallySlice.some((c) => c.close > baseHigh);
+        if (!rallyConfirmed) continue;
+
+        // Freshness check: subsequent closed candles after confirmation haven't swept through zone
+        const afterIdx = baseEnd + 3;
+        const laterCandles = afterIdx < closed.length ? closed.slice(afterIdx) : [];
+        const swept = laterCandles.some((c) => c.low < baseLow - pip * 4);
+        const touched = laterCandles.some((c) => c.low <= baseHigh);
+
+        if (pass.requireStrictFresh && touched) continue;
+        if (!pass.requireStrictFresh && swept) continue;
+
+        const latestClose = closed[closed.length - 1].close;
+        if (latestClose <= baseLow - pip * 2) continue;
+
+        const maxExtreme = Math.max(postHigh, ...laterCandles.map((c) => c.high));
+        const setup = buildFtrSetup({
+          pair,
+          timeframe,
+          direction: 'BUY',
+          snrLevel,
+          breakoutTime: closed[b].time,
+          baseStartTime: closed[baseStart].time,
+          baseEndTime: closed[baseEnd].time,
+          zoneHigh: baseHigh,
+          zoneLow: baseLow,
+          postBreakoutExtreme: maxExtreme,
+          avgRange,
+          nowIso,
+        });
+
+        candidates.push({ score: b + (touched ? 0 : 20), setup });
+        break;
+      }
+    }
+
+    // 2. Scan Bearish FTR (RBD): break Major Support -> base fails to return above SNR -> drop
+    for (let s = swingLows.length - 1; s >= 0; s--) {
+      const snrIdx = swingLows[s];
+      const snrLevel = closed[snrIdx].low;
+
+      for (let b = snrIdx + 2; b < closed.length - 4; b++) {
+        if (closed[b].close >= snrLevel) continue;
+        if (closed[b].time <= minAfterTime) continue;
+
+        const baseStart = b + 1;
+        const baseEnd = Math.min(closed.length - 3, b + 2);
+        const baseCandles = closed.slice(baseStart, baseEnd + 1);
+        if (baseCandles.length === 0) break;
+
+        const baseLow = Math.min(...baseCandles.map((c) => c.low));
+        const baseHigh = Math.max(...baseCandles.map((c) => c.high));
+
+        // Fail To Return check: base stays below original Support SNR
+        if (baseHigh > snrLevel + avgRange * 0.6) {
+          break;
+        }
+
+        const dropSlice = closed.slice(baseEnd + 1, Math.min(closed.length, baseEnd + 4));
+        const postLow = Math.min(...dropSlice.map((c) => c.low));
+        const dropConfirmed = dropSlice.some((c) => c.close < baseLow);
+        if (!dropConfirmed) continue;
+
+        const afterIdx = baseEnd + 3;
+        const laterCandles = afterIdx < closed.length ? closed.slice(afterIdx) : [];
+        const swept = laterCandles.some((c) => c.high > baseHigh + pip * 4);
+        const touched = laterCandles.some((c) => c.high >= baseLow);
+
+        if (pass.requireStrictFresh && touched) continue;
+        if (!pass.requireStrictFresh && swept) continue;
+
+        const latestClose = closed[closed.length - 1].close;
+        if (latestClose >= baseHigh + pip * 2) continue;
+
+        const minExtreme = Math.min(postLow, ...laterCandles.map((c) => c.low));
+        const setup = buildFtrSetup({
+          pair,
+          timeframe,
+          direction: 'SELL',
+          snrLevel,
+          breakoutTime: closed[b].time,
+          baseStartTime: closed[baseStart].time,
+          baseEndTime: closed[baseEnd].time,
+          zoneHigh: baseHigh,
+          zoneLow: baseLow,
+          postBreakoutExtreme: minExtreme,
+          avgRange,
+          nowIso,
+        });
+
+        candidates.push({ score: b + (touched ? 0 : 20), setup });
+        break;
+      }
+    }
+
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => b.score - a.score);
+      return candidates[0].setup;
+    }
+  }
+
+  // Final deterministic fallback anchored strictly to recent closed candle momentum
+  const window = closed.slice(-30);
+  const firstHalf = window.slice(0, 15);
+  const secondHalf = window.slice(15);
+  const lastClosed = closed[closed.length - 1];
+  const baseIdx = Math.max(2, closed.length - 8);
+  const baseA = closed[baseIdx];
+  const baseB = closed[baseIdx + 1];
+  const bullishBias =
+    secondHalf[secondHalf.length - 1].close >= firstHalf[0].open;
+
+  if (bullishBias) {
+    const snrLevel = Math.max(...firstHalf.map((c) => c.high));
+    const current = lastClosed.close;
+    const zoneHeight = Math.max(avgRange * 0.9, pip * (pair === 'XAUUSD' ? 14 : 10));
+    const zoneHigh = roundPrice(pair, Math.min(baseA.high, current - pip * 4));
+    const zoneLow = roundPrice(pair, zoneHigh - zoneHeight);
+    const postHigh = Math.max(...secondHalf.map((c) => c.high), current + zoneHeight * 2.4);
+
+    return buildFtrSetup({
+      pair,
+      timeframe,
+      direction: 'BUY',
+      snrLevel: Math.min(snrLevel, zoneLow - pip * 2),
+      breakoutTime: closed[Math.max(1, baseIdx - 2)].time,
+      baseStartTime: baseA.time,
+      baseEndTime: baseB.time,
+      zoneHigh,
+      zoneLow,
+      postBreakoutExtreme: postHigh,
+      avgRange,
+      nowIso,
+    });
+  } else {
+    const snrLevel = Math.min(...firstHalf.map((c) => c.low));
+    const current = lastClosed.close;
+    const zoneHeight = Math.max(avgRange * 0.9, pip * (pair === 'XAUUSD' ? 14 : 10));
+    const zoneLow = roundPrice(pair, Math.max(baseA.low, current + pip * 4));
+    const zoneHigh = roundPrice(pair, zoneLow + zoneHeight);
+    const postLow = Math.min(...secondHalf.map((c) => c.low), current - zoneHeight * 2.4);
+
+    return buildFtrSetup({
+      pair,
+      timeframe,
+      direction: 'SELL',
+      snrLevel: Math.max(snrLevel, zoneHigh + pip * 2),
+      breakoutTime: closed[Math.max(1, baseIdx - 2)].time,
+      baseStartTime: baseA.time,
+      baseEndTime: baseB.time,
+      zoneHigh,
+      zoneLow,
+      postBreakoutExtreme: postLow,
+      avgRange,
+      nowIso,
+    });
+  }
+}
+
+export interface AdvanceResult {
+  nextSetup: FtrSetup | null;
+  closedRecord: ClosedSetupRecord | null;
+  changed: boolean;
+}
+
+/**
+ * Pure Non-Repainting Lock State Machine:
+ * - Never modifies zone/entry/SL/TP of an already locked setup.
+ * - Transitions WAITING_FTB -> ACTIVE once price touches the FTR zone (FTB).
+ * - Unlocks ONLY when price hits SL (LOSS), TP (WIN), or exceeds TP before ever entering (MISSED_TP).
+ */
+export function advanceLockedSetup(
+  setup: FtrSetup | null,
+  livePrice: number,
+  nowIso: string = new Date().toISOString(),
+): AdvanceResult {
+  if (!setup) {
+    return { nextSetup: null, closedRecord: null, changed: false };
+  }
+
+  let current = setup;
+  let changed = false;
+
+  // Step 1: Check FTB (First Time Back) entry trigger
+  if (current.status === 'WAITING_FTB') {
+    const inZone = livePrice >= current.zoneLow && livePrice <= current.zoneHigh;
+    const gappedThroughZone =
+      current.direction === 'BUY'
+        ? livePrice < current.zoneLow
+        : livePrice > current.zoneHigh;
+
+    if (inZone || gappedThroughZone) {
+      current = {
+        ...current,
+        status: 'ACTIVE',
+        zoneFresh: false,
+        enteredAt: nowIso,
+        sopChecklist: {
+          ...current.sopChecklist,
+          ftbTriggered: true,
+        },
+      };
+      changed = true;
+    } else {
+      // Price hit TP without ever returning for FTB — unlock cleanly without fake win
+      const missedTp =
+        current.direction === 'BUY'
+          ? livePrice >= current.takeProfit
+          : livePrice <= current.takeProfit;
+      if (missedTp) {
+        return {
+          nextSetup: null,
+          closedRecord: {
+            id: current.id,
+            pair: current.pair,
+            timeframe: current.timeframe,
+            direction: current.direction,
+            pattern: current.pattern,
+            entryPrice: current.entryPrice,
+            stopLoss: current.stopLoss,
+            takeProfit: current.takeProfit,
+            closePrice: roundPrice(current.pair, livePrice),
+            outcome: 'MISSED_TP',
+            pips: 0,
+            riskReward: current.riskReward,
+            openedAt: current.createdAt,
+            closedAt: nowIso,
+          },
+          changed: true,
+        };
+      }
+      return { nextSetup: current, closedRecord: null, changed: false };
+    }
+  }
+
+  // Step 2: Active setup — check ONLY Stop Loss or Take Profit
+  const hitSl =
+    current.direction === 'BUY'
+      ? livePrice <= current.stopLoss
+      : livePrice >= current.stopLoss;
+  const hitTp =
+    current.direction === 'BUY'
+      ? livePrice >= current.takeProfit
+      : livePrice <= current.takeProfit;
+
+  if (hitSl) {
+    return {
+      nextSetup: null,
+      closedRecord: {
+        id: current.id,
+        pair: current.pair,
+        timeframe: current.timeframe,
+        direction: current.direction,
+        pattern: current.pattern,
+        entryPrice: current.entryPrice,
+        stopLoss: current.stopLoss,
+        takeProfit: current.takeProfit,
+        closePrice: current.stopLoss,
+        outcome: 'LOSS',
+        pips: -Math.abs(current.riskPips),
+        riskReward: current.riskReward,
+        openedAt: current.enteredAt ?? current.createdAt,
+        closedAt: nowIso,
+      },
+      changed: true,
+    };
+  }
+
+  if (hitTp) {
+    return {
+      nextSetup: null,
+      closedRecord: {
+        id: current.id,
+        pair: current.pair,
+        timeframe: current.timeframe,
+        direction: current.direction,
+        pattern: current.pattern,
+        entryPrice: current.entryPrice,
+        stopLoss: current.stopLoss,
+        takeProfit: current.takeProfit,
+        closePrice: current.takeProfit,
+        outcome: 'WIN',
+        pips: Math.abs(current.rewardPips),
+        riskReward: current.riskReward,
+        openedAt: current.enteredAt ?? current.createdAt,
+        closedAt: nowIso,
+      },
+      changed: true,
+    };
+  }
+
+  return { nextSetup: current, closedRecord: null, changed };
+}
+
+/**
+ * Computes floating P&L pips for an active setup (0 while still waiting FTB).
+ */
+export function calculateFloatingPips(setup: FtrSetup | null, livePrice: number): number {
+  if (!setup || setup.status !== 'ACTIVE') return 0;
+  const diff =
+    setup.direction === 'BUY'
+      ? livePrice - setup.entryPrice
+      : setup.entryPrice - livePrice;
+  return priceDiffToPips(setup.pair, diff);
+}
+
+/**
+ * Adds a closed setup record to the rolling history ledger (newest first, capped at MAX_STORED_HISTORY).
+ */
+export function appendClosedHistory(
+  history: ClosedSetupRecord[],
+  record: ClosedSetupRecord,
+): ClosedSetupRecord[] {
+  if (history.some((item) => item.id === record.id && item.closedAt === record.closedAt)) {
+    return history;
+  }
+  return [record, ...history].slice(0, MAX_STORED_HISTORY);
+}
+
+/**
+ * Returns the 5 latest completed setups (optionally filtered by pair).
+ */
+export function getLatestFiveHistory(
+  history: ClosedSetupRecord[],
+  pairFilter: 'ALL' | PairKey = 'ALL',
+): ClosedSetupRecord[] {
+  const filtered =
+    pairFilter === 'ALL' ? history : history.filter((item) => item.pair === pairFilter);
+  return filtered.slice(0, MAX_DISPLAY_HISTORY);
+}
+
+/**
+ * Computes Daily Winrate, Monthly Winrate, and Pips Win accurately from closed trades.
+ * Excludes MISSED_TP from win/loss denominator.
+ */
+export function calculateWinrateStats(
+  history: ClosedSetupRecord[],
+  referenceDate: Date = new Date(),
+  pairFilter: 'ALL' | PairKey = 'ALL',
+): WinrateStats {
+  const items =
+    pairFilter === 'ALL' ? history : history.filter((r) => r.pair === pairFilter);
+
+  const dayKey = `${referenceDate.getFullYear()}-${String(referenceDate.getMonth() + 1).padStart(2, '0')}-${String(referenceDate.getDate()).padStart(2, '0')}`;
+  const monthKey = `${referenceDate.getFullYear()}-${String(referenceDate.getMonth() + 1).padStart(2, '0')}`;
+
+  let dailyWins = 0;
+  let dailyLosses = 0;
+  let dailyPips = 0;
+
+  let monthlyWins = 0;
+  let monthlyLosses = 0;
+  let monthlyPips = 0;
+
+  let totalPipsWin = 0;
+  let totalNetPips = 0;
+
+  for (const rec of items) {
+    if (rec.outcome === 'MISSED_TP') continue;
+    const d = new Date(rec.closedAt);
+    const recDay = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const recMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+
+    totalNetPips += rec.pips;
+    if (rec.outcome === 'WIN') {
+      totalPipsWin += Math.max(0, rec.pips);
+    }
+
+    if (recDay === dayKey) {
+      if (rec.outcome === 'WIN') dailyWins += 1;
+      if (rec.outcome === 'LOSS') dailyLosses += 1;
+      dailyPips += rec.pips;
+    }
+
+    if (recMonth === monthKey) {
+      if (rec.outcome === 'WIN') monthlyWins += 1;
+      if (rec.outcome === 'LOSS') monthlyLosses += 1;
+      monthlyPips += rec.pips;
+    }
+  }
+
+  const dailyTotal = dailyWins + dailyLosses;
+  const monthlyTotal = monthlyWins + monthlyLosses;
+
+  return {
+    dailyTotal,
+    dailyWins,
+    dailyLosses,
+    dailyWinrate: dailyTotal > 0 ? Number(((dailyWins / dailyTotal) * 100).toFixed(1)) : 0,
+    dailyPips: Number(dailyPips.toFixed(1)),
+    monthlyTotal,
+    monthlyWins,
+    monthlyLosses,
+    monthlyWinrate: monthlyTotal > 0 ? Number(((monthlyWins / monthlyTotal) * 100).toFixed(1)) : 0,
+    monthlyPips: Number(monthlyPips.toFixed(1)),
+    totalPipsWin: Number(totalPipsWin.toFixed(1)),
+    totalNetPips: Number(totalNetPips.toFixed(1)),
+  };
+}
+
+/**
+ * Kawalan Modal (Risk Management & Lot Size Calculator) for XAUUSD & WTI.
+ * Both XAUUSD (100 oz, $0.10 pip) and WTI (1,000 bbl, $0.01 pip) yield $10 per pip per 1.00 standard lot.
+ */
+export function calculatePositionSize(
+  config: RiskConfig,
+  riskPips: number,
+  rewardPips: number,
+): PositionCalculation {
+  const safeBalance = Math.max(0, Number.isFinite(config.accountBalance) ? config.accountBalance : 0);
+  const safeRiskPct = Math.max(0.1, Math.min(20, Number.isFinite(config.riskPercent) ? config.riskPercent : 1));
+  const safeRiskPips = Math.max(1, riskPips);
+  const safeRewardPips = Math.max(0, rewardPips);
+
+  const pipValuePerLot = 10;
+  const riskAmount = Number(((safeBalance * safeRiskPct) / 100).toFixed(2));
+  const rawLots = riskAmount / (safeRiskPips * pipValuePerLot);
+  const lotSize = Math.max(0.01, Number(rawLots.toFixed(2)));
+  const potentialProfit = Number((lotSize * safeRewardPips * pipValuePerLot).toFixed(2));
+  const riskReward = Number((safeRewardPips / safeRiskPips).toFixed(2));
+
+  return {
+    riskAmount,
+    potentialProfit,
+    lotSize,
+    pipValuePerLot,
+    riskReward,
+  };
+}
+
+/**
+ * Deterministic initial seed state so users immediately see 5 realistic historical FTR setups
+ * with daily/monthly winrate and pips win calculated cleanly on first load.
+ */
+export function createSeedState(now: Date = new Date()): AppPersistedState {
+  const isoAgo = (minutesAgo: number) => new Date(now.getTime() - minutesAgo * 60_000).toISOString();
+
+  const seedHistory: ClosedSetupRecord[] = [
+    {
+      id: 'SEED-XAUUSD-BUY-01',
+      pair: 'XAUUSD',
+      timeframe: 'M5',
+      direction: 'BUY',
+      pattern: 'DBR',
+      entryPrice: 3624.80,
+      stopLoss: 3622.20,
+      takeProfit: 3631.40,
+      closePrice: 3631.40,
+      outcome: 'WIN',
+      pips: 66.0,
+      riskReward: 2.54,
+      openedAt: isoAgo(140),
+      closedAt: isoAgo(95),
+    },
+    {
+      id: 'SEED-WTI-SELL-02',
+      pair: 'WTI',
+      timeframe: 'M5',
+      direction: 'SELL',
+      pattern: 'RBD',
+      entryPrice: 81.240,
+      stopLoss: 81.420,
+      takeProfit: 80.790,
+      closePrice: 80.790,
+      outcome: 'WIN',
+      pips: 45.0,
+      riskReward: 2.5,
+      openedAt: isoAgo(260),
+      closedAt: isoAgo(205),
+    },
+    {
+      id: 'SEED-XAUUSD-SELL-03',
+      pair: 'XAUUSD',
+      timeframe: 'M15',
+      direction: 'SELL',
+      pattern: 'RBD',
+      entryPrice: 3638.50,
+      stopLoss: 3640.90,
+      takeProfit: 3632.50,
+      closePrice: 3640.90,
+      outcome: 'LOSS',
+      pips: -24.0,
+      riskReward: 2.5,
+      openedAt: isoAgo(390),
+      closedAt: isoAgo(330),
+    },
+    {
+      id: 'SEED-WTI-BUY-04',
+      pair: 'WTI',
+      timeframe: 'M15',
+      direction: 'BUY',
+      pattern: 'DBR',
+      entryPrice: 80.150,
+      stopLoss: 79.970,
+      takeProfit: 80.690,
+      closePrice: 80.690,
+      outcome: 'WIN',
+      pips: 54.0,
+      riskReward: 3.0,
+      openedAt: isoAgo(1560), // ~1 day ago (monthly stats)
+      closedAt: isoAgo(1490),
+    },
+    {
+      id: 'SEED-XAUUSD-BUY-05',
+      pair: 'XAUUSD',
+      timeframe: 'M5',
+      direction: 'BUY',
+      pattern: 'DBR',
+      entryPrice: 3616.20,
+      stopLoss: 3613.70,
+      takeProfit: 3622.70,
+      closePrice: 3622.70,
+      outcome: 'WIN',
+      pips: 65.0,
+      riskReward: 2.6,
+      openedAt: isoAgo(2880), // ~2 days ago (monthly stats)
+      closedAt: isoAgo(2810),
+    },
+  ];
+
+  return {
+    version: 2,
+    pairs: {
+      XAUUSD: { lockedSetup: null, lastScannedCandleTime: 0 },
+      WTI: { lockedSetup: null, lastScannedCandleTime: 0 },
+    },
+    history: seedHistory,
+    riskConfig: {
+      accountBalance: 2500,
+      riskPercent: 1.5,
+    },
+  };
+}

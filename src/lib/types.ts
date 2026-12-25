@@ -1,0 +1,123 @@
+export type PairKey = 'XAUUSD' | 'WTI';
+export type TimeframeKey = 'M1' | 'M5' | 'M15';
+export type SetupDirection = 'BUY' | 'SELL';
+export type SetupStatus = 'WAITING_FTB' | 'ACTIVE';
+export type SetupOutcome = 'WIN' | 'LOSS' | 'MISSED_TP';
+export type NavTab = 'chart' | 'history' | 'sop';
+export type ChartSource = 'ftr' | 'tradingview';
+
+export interface Candle {
+  time: number; // unix seconds
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume?: number;
+}
+
+export interface MarketSnapshot {
+  pair: PairKey;
+  timeframe: TimeframeKey;
+  symbol: string;
+  price: number;
+  bid: number;
+  ask: number;
+  spread: number;
+  dayChange: number;
+  dayChangePct: number;
+  source: string;
+  isLive: boolean;
+  updatedAt: string;
+  candles: Candle[];
+}
+
+export interface FtrSetup {
+  id: string;
+  pair: PairKey;
+  timeframe: TimeframeKey;
+  direction: SetupDirection;
+  pattern: 'DBR' | 'RBD';
+  status: SetupStatus;
+  locked: true;
+  nonRepaint: true;
+  snrLevel: number;
+  breakoutTime: number;
+  baseStartTime: number;
+  baseEndTime: number;
+  zoneHigh: number;
+  zoneLow: number;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  riskPips: number;
+  rewardPips: number;
+  riskReward: number;
+  zoneFresh: boolean;
+  createdAt: string; // ISO string
+  enteredAt?: string; // ISO string when FTB triggered
+  notes: string;
+  sopChecklist: {
+    snrIdentified: boolean;
+    breakoutConfirmed: boolean;
+    baseMarkedFresh: boolean;
+    ftbTriggered: boolean;
+    riskDefined: boolean;
+  };
+}
+
+export interface ClosedSetupRecord {
+  id: string;
+  pair: PairKey;
+  timeframe: TimeframeKey;
+  direction: SetupDirection;
+  pattern: 'DBR' | 'RBD';
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  closePrice: number;
+  outcome: SetupOutcome;
+  pips: number; // positive for WIN, negative for LOSS, 0 for MISSED_TP
+  riskReward: number;
+  openedAt: string; // ISO
+  closedAt: string; // ISO
+}
+
+export interface WinrateStats {
+  dailyTotal: number;
+  dailyWins: number;
+  dailyLosses: number;
+  dailyWinrate: number;
+  dailyPips: number;
+  monthlyTotal: number;
+  monthlyWins: number;
+  monthlyLosses: number;
+  monthlyWinrate: number;
+  monthlyPips: number;
+  totalPipsWin: number; // sum of positive winning pips
+  totalNetPips: number;
+}
+
+export interface RiskConfig {
+  accountBalance: number;
+  riskPercent: number;
+}
+
+export interface PositionCalculation {
+  riskAmount: number;
+  potentialProfit: number;
+  lotSize: number;
+  pipValuePerLot: number;
+  riskReward: number;
+}
+
+export interface PairState {
+  lockedSetup: FtrSetup | null;
+  lastScannedCandleTime: number;
+}
+
+export interface AppPersistedState {
+  version: number;
+  pairs: Record<PairKey, PairState>;
+  history: ClosedSetupRecord[]; // newest first, up to 200 stored, top 5 displayed
+  riskConfig: RiskConfig;
+}
