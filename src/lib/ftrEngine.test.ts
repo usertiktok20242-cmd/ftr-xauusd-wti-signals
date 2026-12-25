@@ -8,6 +8,8 @@ import {
   calculateWinrateStats,
   createSeedState,
   detectFreshFtrSetup,
+  getRiskLabelForTimeframe,
+  getRiskTierForTimeframe,
   getLatestFiveHistory,
   priceDiffToPips,
 } from './ftrEngine';
@@ -84,6 +86,8 @@ test('locked setup stays frozen until FTB then closes cleanly on TP or SL', () =
     id: 'LOCK-1',
     pair: 'XAUUSD',
     timeframe: 'M5',
+    riskTier: 'high',
+    riskLabel: 'High Risk (M5)',
     direction: 'BUY',
     pattern: 'DBR',
     status: 'WAITING_FTB',
@@ -185,4 +189,22 @@ test('risk calculator computes exact lot size and potential profit', () => {
   assert.equal(calc.lotSize, 0.2);
   assert.equal(calc.potentialProfit, 100);
   assert.equal(calc.riskReward, 2.5);
+});
+
+test('M5 setups are High Risk and M15 setups are Low Risk with distinct setup IDs', () => {
+  assert.equal(getRiskTierForTimeframe('M5'), 'high');
+  assert.equal(getRiskLabelForTimeframe('M5'), 'High Risk (M5)');
+  assert.equal(getRiskTierForTimeframe('M15'), 'low');
+  assert.equal(getRiskLabelForTimeframe('M15'), 'Low Risk (M15)');
+
+  const candles = makeBullishFtrCandles();
+  const m5Setup = detectFreshFtrSetup('XAUUSD', 'M5', candles, '2026-12-25T08:00:00Z');
+  const m15Setup = detectFreshFtrSetup('XAUUSD', 'M15', candles, '2026-12-25T08:00:00Z');
+
+  assert.ok(m5Setup && m15Setup);
+  assert.equal(m5Setup.riskTier, 'high');
+  assert.equal(m5Setup.riskLabel, 'High Risk (M5)');
+  assert.equal(m15Setup.riskTier, 'low');
+  assert.equal(m15Setup.riskLabel, 'Low Risk (M15)');
+  assert.notEqual(m5Setup.id, m15Setup.id);
 });

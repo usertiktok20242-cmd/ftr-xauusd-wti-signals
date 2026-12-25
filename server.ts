@@ -1,7 +1,27 @@
 import express, { type Request, type Response } from 'express';
+import https from 'node:https';
 import path from 'path';
 import fs from 'fs';
 import dotenv from 'dotenv';
+import {
+  advanceLockedSetup,
+  appendClosedHistory,
+  createEmptySlots,
+  detectFreshFtrSetup,
+  formatPips,
+  formatPrice,
+  getRiskLabelForTimeframe,
+  getRiskTierForTimeframe,
+  makeSlotKey,
+  SCANNER_TIMEFRAMES,
+} from './src/lib/ftrEngine.js';
+import type {
+  ClosedSetupRecord,
+  FtrSetup,
+  MarketFeedStatus,
+  RiskTier,
+  ServerFtrState,
+} from './src/lib/types.js';
 
 dotenv.config();
 
@@ -465,8 +485,427 @@ async function getMarketData(pair: PairKey, tf: TimeframeKey): Promise<MarketPay
   };
 }
 
+
+// ---------------------------------------------------------------------------
+// Persistent Data Directory & Server-Side FTR State (M5 High Risk / M15 Low Risk)
+// ---------------------------------------------------------------------------
+
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const FTR_STATE_FILE = path.resolve(DATA_DIR, 'ftr-state.json');
+const TELEGRAM_PREFS_FILE = path.resolve(DATA_DIR, 'telegram-preferences.json');
+const TELEGRAM_SENT_FILE = path.resolve(DATA_DIR, 'telegram-sent-ids.json');
+const TELEGRAM_SENT_IDS_MAX = 500;
+
+function ensureDataDir(): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  }
+}
+
+function loadServerFtrState(): ServerFtrState {
+  try {
+    if (fs.existsSync(FTR_STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(FTR_STATE_FILE, 'utf8')) as Partial<ServerFtrState>;
+      const empty = createEmptySlots();
+      return {
+        slots: {
+          'XAUUSD:M5': parsed.slots?.['XAUUSD:M5'] ?? empty['XAUUSD:M5'],
+          'XAUUSD:M15': parsed.slots?.['XAUUSD:M15'] ?? empty['XAUUSD:M15'],
+          'WTI:M5': parsed.slots?.['WTI:M5'] ?? empty['WTI:M5'],
+          'WTI:M15': parsed.slots?.['WTI:M15'] ?? empty['WTI:M15'],
+        },
+        history: Array.isArray(parsed.history) ? parsed.history : [],
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      };
+    }
+  } catch {
+    // Fall back to fresh state
+  }
+  return {
+    slots: createEmptySlots(),
+    history: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+let serverFtrState: ServerFtrState = loadServerFtrState();
+
+function saveServerFtrState(): void {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(FTR_STATE_FILE, JSON.stringify(serverFtrState, null, 2), { mode: 0o600 });
+  } catch {
+    // Keep in memory if filesystem write fails
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Telegram Bot Notifications (TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)
+// ---------------------------------------------------------------------------
+
+const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN ?? '').trim();
+const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID ?? '').trim();
+const TELEGRAM_CONFIGURED = Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
+const TELEGRAM_TEST_TEXT =
+  '✅ Ujian Notifikasi FTR Signal Desk berjaya! Pelayan Render sedang mengimbas setup M5 (High Risk) & M15 (Low Risk) untuk XAUUSD & WTI.';
+
+function parseTelegramTiersEnv(): Record<RiskTier, boolean> {
+  const raw = (process.env.TELEGRAM_TIERS ?? '').trim();
+  if (!raw) return { low: true, high: true };
+  const parts = new Set(
+    raw
+      .split(',')
+      .map((p) => p.trim().toLowerCase().replace(/\s*risk$/, ''))
+      .filter(Boolean),
+  );
+  return { low: parts.has('low'), high: parts.has('high') };
+}
+
+function loadTelegramTiers(): Record<RiskTier, boolean> {
+  const defaults = parseTelegramTiersEnv();
+  try {
+    if (fs.existsSync(TELEGRAM_PREFS_FILE)) {
+      const saved = JSON.parse(fs.readFileSync(TELEGRAM_PREFS_FILE, 'utf8')) as Partial<
+        Record<RiskTier, unknown>
+      >;
+      return {
+        low: typeof saved.low === 'boolean' ? saved.low : defaults.low,
+        high: typeof saved.high === 'boolean' ? saved.high : defaults.high,
+      };
+    }
+  } catch {
+    // Fall back to env defaults
+  }
+  return defaults;
+}
+
+let telegramTiers: Record<RiskTier, boolean> = loadTelegramTiers();
+
+function saveTelegramTiers(): void {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(TELEGRAM_PREFS_FILE, JSON.stringify(telegramTiers, null, 2), { mode: 0o600 });
+  } catch {
+    // Keep in memory if write fails
+  }
+}
+
+const telegramSentIds = new Set<string>();
+try {
+  if (fs.existsSync(TELEGRAM_SENT_FILE)) {
+    const saved = JSON.parse(fs.readFileSync(TELEGRAM_SENT_FILE, 'utf8')) as unknown;
+    if (Array.isArray(saved)) {
+      for (const id of saved) if (typeof id === 'string') telegramSentIds.add(id);
+    }
+  }
+} catch {
+  // Start clean if unreadable
+}
+
+function rememberTelegramSentId(id: string): void {
+  telegramSentIds.add(id);
+  while (telegramSentIds.size > TELEGRAM_SENT_IDS_MAX) {
+    const first = telegramSentIds.values().next().value;
+    if (!first) break;
+    telegramSentIds.delete(first);
+  }
+  try {
+    ensureDataDir();
+    fs.writeFileSync(TELEGRAM_SENT_FILE, JSON.stringify(Array.from(telegramSentIds)), { mode: 0o600 });
+  } catch {
+    // Keep in memory
+  }
+}
+
+function escapeTelegramHtml(text: string): string {
+  return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+const TELEGRAM_FRESH_ON_BOOT_MS = 15 * 60_000;
+const telegramInFlightIds = new Set<string>();
+
+function sanitizeTelegramError(err: unknown): string {
+  const e = err as { name?: string; code?: string; message?: string; cause?: { code?: string; message?: string } };
+  const parts = [e?.code, e?.cause?.code, e?.name, e?.message, e?.cause?.message].filter(
+    (p): p is string => typeof p === 'string' && p.length > 0,
+  );
+  const raw = parts.join(' | ') || 'unknown error';
+  const scrubbed = TELEGRAM_BOT_TOKEN ? raw.split(TELEGRAM_BOT_TOKEN).join('[REDACTED]') : raw;
+  return scrubbed.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot[REDACTED]').slice(0, 220);
+}
+
+function postTelegramHttpsIpv4(payloadJson: string, timeoutMs = 15_000): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const bodyBuf = Buffer.from(payloadJson, 'utf8');
+    const req = https.request(
+      {
+        hostname: 'api.telegram.org',
+        port: 443,
+        path: `/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+        method: 'POST',
+        family: 4, // Force IPv4 to avoid Node 22 IPv6/Happy Eyeballs issues on Render
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': bodyBuf.length,
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(Object.assign(new Error('Telegram request timed out'), { code: 'ETIMEDOUT' }));
+    });
+    req.on('error', reject);
+    req.write(bodyBuf);
+    req.end();
+  });
+}
+
+async function sendTelegramMessage(text: string): Promise<{ ok: boolean; message: string }> {
+  if (!TELEGRAM_CONFIGURED) {
+    return {
+      ok: false,
+      message: 'Telegram belum disambung. Tetapkan TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID di pelayan.',
+    };
+  }
+  const payloadJson = JSON.stringify({
+    chat_id: TELEGRAM_CHAT_ID,
+    text,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+  });
+
+  const maxAttempts = 3;
+  const retryDelaysMs = [800, 2000];
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await postTelegramHttpsIpv4(payloadJson, 15_000);
+      let data: { ok?: boolean; description?: string; parameters?: { retry_after?: number } } = {};
+      try {
+        data = JSON.parse(res.body) as typeof data;
+      } catch {
+        data = {};
+      }
+
+      if (res.status >= 200 && res.status < 300 && data.ok) {
+        return { ok: true, message: 'Mesej Telegram berjaya dihantar.' };
+      }
+
+      const reason =
+        typeof data.description === 'string' ? data.description.slice(0, 200) : `HTTP ${res.status}`;
+      const retryable = res.status === 429 || res.status >= 500 || res.status === 0;
+      console.warn(`[Telegram] Gagal menghantar mesej (percubaan ${attempt}/${maxAttempts}): ${reason}`);
+
+      if (retryable && attempt < maxAttempts) {
+        const retryAfterMs =
+          typeof data.parameters?.retry_after === 'number' && data.parameters.retry_after > 0
+            ? Math.min(data.parameters.retry_after * 1000, 10_000)
+            : retryDelaysMs[attempt - 1] ?? 1500;
+        await new Promise((r) => setTimeout(r, retryAfterMs));
+        continue;
+      }
+      return { ok: false, message: `Telegram menolak mesej: ${reason}` };
+    } catch (err) {
+      const detail = sanitizeTelegramError(err);
+      console.warn(`[Telegram] Ralat rangkaian semasa menghantar mesej (percubaan ${attempt}/${maxAttempts}): ${detail}`);
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, retryDelaysMs[attempt - 1] ?? 1500));
+        continue;
+      }
+      return { ok: false, message: 'Ralat rangkaian semasa menghubungi Telegram.' };
+    }
+  }
+  return { ok: false, message: 'Ralat rangkaian semasa menghubungi Telegram.' };
+}
+
+function buildTelegramSetupMessage(setup: FtrSetup): string {
+  const pairLabel = setup.pair === 'XAUUSD' ? 'XAU/USD' : 'WTI';
+  const dirEmoji = setup.direction === 'BUY' ? '🟢' : '🔴';
+  const tier = setup.riskTier ?? getRiskTierForTimeframe(setup.timeframe);
+  const riskEmoji = tier === 'high' ? '🔥' : '🛡️';
+  const riskLabel = setup.riskLabel ?? getRiskLabelForTimeframe(setup.timeframe);
+  const statusLabel = setup.status === 'ACTIVE' ? 'FTB Aktif (Dalam Posisi)' : 'Menunggu FTB Pertama';
+  const e = escapeTelegramHtml;
+
+  return [
+    `🔔 <b>Setup Baru · FTR Signal Desk</b>`,
+    ``,
+    `<b>Instrumen:</b> ${e(pairLabel)}`,
+    `<b>Arah:</b> ${dirEmoji} ${e(setup.direction)} (${e(setup.pattern)})`,
+    `<b>Tahap Risiko:</b> ${riskEmoji} ${e(riskLabel)}`,
+    `<b>Status:</b> ${e(statusLabel)}`,
+    ``,
+    `<b>Zon Entry:</b> ${e(formatPrice(setup.pair, setup.zoneLow))} – ${e(formatPrice(setup.pair, setup.zoneHigh))}`,
+    `<b>Entry:</b> ${e(formatPrice(setup.pair, setup.entryPrice))}`,
+    `<b>SL:</b> ${e(formatPrice(setup.pair, setup.stopLoss))} (-${setup.riskPips.toFixed(1)} pips)`,
+    `<b>TP:</b> ${e(formatPrice(setup.pair, setup.takeProfit))} (+${setup.rewardPips.toFixed(1)} pips)`,
+    `<b>R:R:</b> 1:${setup.riskReward.toFixed(2)}`,
+  ].join('\n');
+}
+
+function buildTelegramOutcomeMessage(record: ClosedSetupRecord): string {
+  const pairLabel = record.pair === 'XAUUSD' ? 'XAU/USD' : 'WTI';
+  const tier = record.riskTier ?? getRiskTierForTimeframe(record.timeframe);
+  const riskLabel = record.riskLabel ?? getRiskLabelForTimeframe(record.timeframe);
+  const isWin = record.outcome === 'WIN';
+  const header = isWin ? '✅ <b>TP Tercapai · FTR Signal Desk</b>' : '❌ <b>SL Terkena · FTR Signal Desk</b>';
+  const e = escapeTelegramHtml;
+
+  return [
+    header,
+    ``,
+    `<b>Instrumen:</b> ${e(pairLabel)}`,
+    `<b>Arah:</b> ${e(record.direction)} (${e(record.pattern)})`,
+    `<b>Tahap Risiko:</b> ${e(riskLabel)}`,
+    `<b>Keputusan:</b> ${e(formatPips(record.pips))}`,
+    `<b>Entry → Tutup:</b> ${e(formatPrice(record.pair, record.entryPrice))} → ${e(formatPrice(record.pair, record.closePrice))}`,
+  ].join('\n');
+}
+
+async function notifyTelegramSetup(setup: FtrSetup): Promise<boolean> {
+  if (!TELEGRAM_CONFIGURED) return false;
+  const tier = setup.riskTier ?? getRiskTierForTimeframe(setup.timeframe);
+  if (!telegramTiers[tier]) return false;
+  if (telegramSentIds.has(setup.id) || telegramInFlightIds.has(setup.id)) return false;
+
+  telegramInFlightIds.add(setup.id);
+  try {
+    const res = await sendTelegramMessage(buildTelegramSetupMessage(setup));
+    if (res.ok) {
+      rememberTelegramSentId(setup.id);
+      return true;
+    }
+    return false;
+  } finally {
+    telegramInFlightIds.delete(setup.id);
+  }
+}
+
+async function notifyTelegramOutcome(record: ClosedSetupRecord): Promise<boolean> {
+  if (!TELEGRAM_CONFIGURED) return false;
+  if (record.outcome !== 'WIN' && record.outcome !== 'LOSS') return false;
+  const tier = record.riskTier ?? getRiskTierForTimeframe(record.timeframe);
+  if (!telegramTiers[tier]) return false;
+  const key = `${record.id}:outcome:${record.outcome}`;
+  if (telegramSentIds.has(key) || telegramInFlightIds.has(key)) return false;
+
+  telegramInFlightIds.add(key);
+  try {
+    const res = await sendTelegramMessage(buildTelegramOutcomeMessage(record));
+    if (res.ok) {
+      rememberTelegramSentId(key);
+      return true;
+    }
+    return false;
+  } finally {
+    telegramInFlightIds.delete(key);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Server-Side Dual-Tier FTR Scanner (M5 High Risk & M15 Low Risk)
+// ---------------------------------------------------------------------------
+
+let isFirstServerScan = true;
+let scanRunning = false;
+
+async function runServerFtrScan(): Promise<void> {
+  if (scanRunning) return;
+  scanRunning = true;
+  try {
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    let dirty = false;
+
+    const pairs: PairKey[] = ['XAUUSD', 'WTI'];
+    for (const pair of pairs) {
+      const quote = quotes.get(pair);
+      if (!quote || !quote.isLive || quote.price <= 0) continue;
+
+      for (const tf of SCANNER_TIMEFRAMES) {
+        const candles = getSortedCandles(pair, tf);
+        if (candles.length < 18) continue;
+
+        const slotKey = makeSlotKey(pair, tf);
+        const slot = serverFtrState.slots[slotKey];
+
+        if (!slot.lockedSetup) {
+          const fresh = detectFreshFtrSetup(pair, tf, candles, nowIso, slot.lastScannedCandleTime);
+          if (fresh) {
+            serverFtrState.slots[slotKey] = {
+              lockedSetup: fresh,
+              lastScannedCandleTime: slot.lastScannedCandleTime,
+            };
+            dirty = true;
+
+            const breakoutAgeMs = nowMs - fresh.breakoutTime * 1000;
+            if (isFirstServerScan && breakoutAgeMs > TELEGRAM_FRESH_ON_BOOT_MS) {
+              if (TELEGRAM_CONFIGURED && !telegramSentIds.has(fresh.id)) {
+                rememberTelegramSentId(fresh.id);
+              }
+            } else {
+              void notifyTelegramSetup(fresh);
+            }
+          }
+        } else {
+          const res = advanceLockedSetup(slot.lockedSetup, quote.price, nowIso);
+          if (res.changed) {
+            dirty = true;
+            if (res.closedRecord) {
+              const rec = res.closedRecord;
+              serverFtrState.history = appendClosedHistory(serverFtrState.history, rec);
+              void notifyTelegramOutcome(rec);
+
+              const closedCandleTime = candles[candles.length - 1]?.time ?? 0;
+              const nextFresh = detectFreshFtrSetup(pair, tf, candles, nowIso, closedCandleTime);
+              serverFtrState.slots[slotKey] = {
+                lockedSetup: nextFresh,
+                lastScannedCandleTime: closedCandleTime,
+              };
+              if (nextFresh) {
+                void notifyTelegramSetup(nextFresh);
+              }
+            } else if (res.nextSetup) {
+              serverFtrState.slots[slotKey] = {
+                ...slot,
+                lockedSetup: res.nextSetup,
+              };
+            }
+          }
+        }
+      }
+    }
+
+    if (dirty) {
+      serverFtrState.updatedAt = nowIso;
+      saveServerFtrState();
+    }
+    if (quotes.get('XAUUSD')?.isLive || quotes.get('WTI')?.isLive) {
+      isFirstServerScan = false;
+    }
+  } finally {
+    scanRunning = false;
+  }
+}
+
 async function startServer() {
   connectTradingViewStream();
+  setTimeout(() => {
+    void runServerFtrScan();
+  }, 3_000);
+  setInterval(() => {
+    void runServerFtrScan();
+  }, 5_000);
 
   const app = express();
   const port = Number(process.env.PORT || 3000);
@@ -482,6 +921,69 @@ async function startServer() {
       wtiBars: getSortedCandles('WTI', 'M5').length,
       time: new Date().toISOString(),
     });
+  });
+
+
+  app.get('/api/market/status', (_req: Request, res: Response) => {
+    const xauQuote = quotes.get('XAUUSD');
+    const wtiQuote = quotes.get('WTI');
+    const xauLive = Boolean(xauQuote?.isLive && getSortedCandles('XAUUSD', 'M5').length > 0);
+    const wtiLive = Boolean(wtiQuote?.isLive && getSortedCandles('WTI', 'M5').length > 0);
+    const ready = xauLive || wtiLive;
+    const status: MarketFeedStatus = {
+      mode: ready ? 'tradingview_oanda' : 'connecting',
+      environment: 'tradingview',
+      message: ready
+        ? 'Suapan live disegerakkan terus dari TradingView (OANDA:XAUUSD & OANDA:WTICOUSD)'
+        : 'Menyambung ke suapan TradingView OANDA...',
+      wsConnected,
+      xauLive,
+      wtiLive,
+      updatedAt: Date.now(),
+    };
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(status);
+  });
+
+  app.get('/api/ftr/state', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(serverFtrState);
+  });
+
+  app.get('/api/telegram/status', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      configured: TELEGRAM_CONFIGURED,
+      hasToken: Boolean(TELEGRAM_BOT_TOKEN),
+      hasChatId: Boolean(TELEGRAM_CHAT_ID),
+      tiers: { ...telegramTiers },
+    });
+  });
+
+  app.post('/api/telegram/test', async (_req: Request, res: Response) => {
+    if (!TELEGRAM_CONFIGURED) {
+      res.status(400).json({
+        ok: false,
+        message: 'Telegram belum disambung. Tetapkan TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID di pelayan.',
+      });
+      return;
+    }
+    const result = await sendTelegramMessage(escapeTelegramHtml(TELEGRAM_TEST_TEXT));
+    res.status(result.ok ? 200 : 502).json({
+      ok: result.ok,
+      message: result.ok ? TELEGRAM_TEST_TEXT : result.message,
+    });
+  });
+
+  app.post('/api/telegram/preferences', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Partial<Record<RiskTier, unknown>>;
+    const next: Record<RiskTier, boolean> = {
+      low: typeof body.low === 'boolean' ? body.low : telegramTiers.low,
+      high: typeof body.high === 'boolean' ? body.high : telegramTiers.high,
+    };
+    telegramTiers = next;
+    saveTelegramTiers();
+    res.json({ ok: true, tiers: { ...telegramTiers } });
   });
 
   app.get('/api/market', async (req: Request, res: Response) => {

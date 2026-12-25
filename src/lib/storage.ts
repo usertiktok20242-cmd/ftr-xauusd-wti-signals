@@ -1,7 +1,7 @@
-import { createSeedState } from './ftrEngine';
+import { createEmptySlots, createSeedState } from './ftrEngine';
 import type { AppPersistedState } from './types';
 
-const STORAGE_KEY = 'ftr_signal_desk_state_v2';
+const STORAGE_KEY = 'ftr_signal_desk_state_v3';
 
 export function loadPersistedState(): AppPersistedState {
   if (typeof window === 'undefined') {
@@ -9,29 +9,28 @@ export function loadPersistedState(): AppPersistedState {
   }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createSeedState();
-    const parsed = JSON.parse(raw) as Partial<AppPersistedState>;
-    if (
-      parsed &&
-      parsed.version === 2 &&
-      parsed.pairs?.XAUUSD &&
-      parsed.pairs?.WTI &&
-      Array.isArray(parsed.history) &&
-      parsed.riskConfig
-    ) {
+    if (!raw) {
       return {
-        version: 2,
+        version: 3,
+        slots: createEmptySlots(),
         pairs: {
-          XAUUSD: {
-            lockedSetup: parsed.pairs.XAUUSD.lockedSetup ?? null,
-            lastScannedCandleTime: Number(parsed.pairs.XAUUSD.lastScannedCandleTime) || 0,
-          },
-          WTI: {
-            lockedSetup: parsed.pairs.WTI.lockedSetup ?? null,
-            lastScannedCandleTime: Number(parsed.pairs.WTI.lastScannedCandleTime) || 0,
-          },
+          XAUUSD: { lockedSetup: null, lastScannedCandleTime: 0 },
+          WTI: { lockedSetup: null, lastScannedCandleTime: 0 },
         },
-        history: parsed.history,
+        history: [],
+        riskConfig: { accountBalance: 2500, riskPercent: 1.5 },
+      };
+    }
+    const parsed = JSON.parse(raw) as Partial<AppPersistedState>;
+    if (parsed && parsed.riskConfig) {
+      return {
+        version: 3,
+        slots: parsed.slots ?? createEmptySlots(),
+        pairs: parsed.pairs ?? {
+          XAUUSD: { lockedSetup: null, lastScannedCandleTime: 0 },
+          WTI: { lockedSetup: null, lastScannedCandleTime: 0 },
+        },
+        history: Array.isArray(parsed.history) ? parsed.history : [],
         riskConfig: {
           accountBalance: Number(parsed.riskConfig.accountBalance) || 2500,
           riskPercent: Number(parsed.riskConfig.riskPercent) || 1.5,
@@ -41,7 +40,16 @@ export function loadPersistedState(): AppPersistedState {
   } catch {
     // ignore corrupt localStorage
   }
-  return createSeedState();
+  return {
+    version: 3,
+    slots: createEmptySlots(),
+    pairs: {
+      XAUUSD: { lockedSetup: null, lastScannedCandleTime: 0 },
+      WTI: { lockedSetup: null, lastScannedCandleTime: 0 },
+    },
+    history: [],
+    riskConfig: { accountBalance: 2500, riskPercent: 1.5 },
+  };
 }
 
 export function savePersistedState(state: AppPersistedState): void {

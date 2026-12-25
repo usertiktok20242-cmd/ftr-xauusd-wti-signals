@@ -1,11 +1,13 @@
 import React from 'react';
-import { formatPips, formatPrice } from '../lib/ftrEngine';
-import type { ClosedSetupRecord, PairKey, WinrateStats } from '../lib/types';
+import { formatPips, formatPrice, getRiskLabelForTimeframe, getRiskTierForTimeframe } from '../lib/ftrEngine';
+import type { ClosedSetupRecord, PairKey, RiskTier, WinrateStats } from '../lib/types';
 
 interface HistoryTableProps {
-  items: ClosedSetupRecord[]; // strictly capped at latest 5
+  items: ClosedSetupRecord[];
   pairFilter: 'ALL' | PairKey;
   onChangeFilter: (next: 'ALL' | PairKey) => void;
+  tierFilter: 'ALL' | RiskTier;
+  onChangeTierFilter: (next: 'ALL' | RiskTier) => void;
   stats: WinrateStats;
   expanded?: boolean;
 }
@@ -23,6 +25,8 @@ export function HistoryTable({
   items,
   pairFilter,
   onChangeFilter,
+  tierFilter,
+  onChangeTierFilter,
   stats,
   expanded = false,
 }: HistoryTableProps) {
@@ -131,6 +135,8 @@ export function HistoryTable({
               {items.map((row) => {
                 const isBuy = row.direction === 'BUY';
                 const isWin = row.outcome === 'WIN';
+                const tier = row.riskTier ?? getRiskTierForTimeframe(row.timeframe);
+                const riskLabel = row.riskLabel ?? getRiskLabelForTimeframe(row.timeframe);
                 const isLoss = row.outcome === 'LOSS';
                 return (
                   <tr

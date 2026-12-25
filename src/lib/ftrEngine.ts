@@ -6,6 +6,9 @@ import type {
   PairKey,
   PositionCalculation,
   RiskConfig,
+  RiskTier,
+  ScannerTimeframe,
+  SlotKey,
   SetupDirection,
   TimeframeKey,
   WinrateStats,
@@ -13,6 +16,31 @@ import type {
 
 export const MAX_DISPLAY_HISTORY = 5;
 export const MAX_STORED_HISTORY = 200;
+
+export const SCANNER_TIMEFRAMES: readonly ScannerTimeframe[] = ['M5', 'M15'] as const;
+
+export function getRiskTierForTimeframe(timeframe: TimeframeKey): RiskTier {
+  return timeframe === 'M15' ? 'low' : 'high';
+}
+
+export function getRiskLabelForTimeframe(timeframe: TimeframeKey): string {
+  if (timeframe === 'M15') return 'Low Risk (M15)';
+  if (timeframe === 'M5') return 'High Risk (M5)';
+  return 'High Risk (M1)';
+}
+
+export function makeSlotKey(pair: PairKey, timeframe: ScannerTimeframe): SlotKey {
+  return `${pair}:${timeframe}` as SlotKey;
+}
+
+export function createEmptySlots(): Record<SlotKey, { lockedSetup: FtrSetup | null; lastScannedCandleTime: number }> {
+  return {
+    'XAUUSD:M5': { lockedSetup: null, lastScannedCandleTime: 0 },
+    'XAUUSD:M15': { lockedSetup: null, lastScannedCandleTime: 0 },
+    'WTI:M5': { lockedSetup: null, lastScannedCandleTime: 0 },
+    'WTI:M15': { lockedSetup: null, lastScannedCandleTime: 0 },
+  };
+}
 
 export function getPipSize(pair: PairKey): number {
   return pair === 'XAUUSD' ? 0.1 : 0.01;
@@ -71,8 +99,8 @@ function findSwingIndices(
   return results;
 }
 
-function makeSetupId(pair: PairKey, direction: SetupDirection, baseStartTime: number): string {
-  return `FTR-${pair}-${direction}-${baseStartTime}`;
+function makeSetupId(pair: PairKey, timeframe: TimeframeKey, direction: SetupDirection, baseStartTime: number): string {
+  return `FTR-${pair}-${timeframe}-${direction}-${baseStartTime}`;
 }
 
 function buildFtrSetup(params: {
@@ -143,9 +171,11 @@ function buildFtrSetup(params: {
   const riskReward = Number((rewardPips / riskPips).toFixed(2));
 
   return {
-    id: makeSetupId(pair, direction, baseStartTime),
+    id: makeSetupId(pair, timeframe, direction, baseStartTime),
     pair,
     timeframe,
+    riskTier: getRiskTierForTimeframe(timeframe),
+    riskLabel: getRiskLabelForTimeframe(timeframe),
     direction,
     pattern: direction === 'BUY' ? 'DBR' : 'RBD',
     status: 'WAITING_FTB',
@@ -452,6 +482,8 @@ export function advanceLockedSetup(
             id: current.id,
             pair: current.pair,
             timeframe: current.timeframe,
+            riskTier: current.riskTier ?? getRiskTierForTimeframe(current.timeframe),
+            riskLabel: current.riskLabel ?? getRiskLabelForTimeframe(current.timeframe),
             direction: current.direction,
             pattern: current.pattern,
             entryPrice: current.entryPrice,
@@ -488,6 +520,8 @@ export function advanceLockedSetup(
         id: current.id,
         pair: current.pair,
         timeframe: current.timeframe,
+        riskTier: current.riskTier ?? getRiskTierForTimeframe(current.timeframe),
+        riskLabel: current.riskLabel ?? getRiskLabelForTimeframe(current.timeframe),
         direction: current.direction,
         pattern: current.pattern,
         entryPrice: current.entryPrice,
@@ -511,6 +545,8 @@ export function advanceLockedSetup(
         id: current.id,
         pair: current.pair,
         timeframe: current.timeframe,
+        riskTier: current.riskTier ?? getRiskTierForTimeframe(current.timeframe),
+        riskLabel: current.riskLabel ?? getRiskLabelForTimeframe(current.timeframe),
         direction: current.direction,
         pattern: current.pattern,
         entryPrice: current.entryPrice,
@@ -561,9 +597,16 @@ export function appendClosedHistory(
 export function getLatestFiveHistory(
   history: ClosedSetupRecord[],
   pairFilter: 'ALL' | PairKey = 'ALL',
+  tierFilter: 'ALL' | RiskTier = 'ALL',
 ): ClosedSetupRecord[] {
-  const filtered =
-    pairFilter === 'ALL' ? history : history.filter((item) => item.pair === pairFilter);
+  const filtered = history.filter((item) => {
+    if (pairFilter !== 'ALL' && item.pair !== pairFilter) return false;
+    if (tierFilter !== 'ALL') {
+      const tier = item.riskTier ?? getRiskTierForTimeframe(item.timeframe);
+      if (tier !== tierFilter) return false;
+    }
+    return true;
+  });
   return filtered.slice(0, MAX_DISPLAY_HISTORY);
 }
 
@@ -575,9 +618,16 @@ export function calculateWinrateStats(
   history: ClosedSetupRecord[],
   referenceDate: Date = new Date(),
   pairFilter: 'ALL' | PairKey = 'ALL',
+  tierFilter: 'ALL' | RiskTier = 'ALL',
 ): WinrateStats {
-  const items =
-    pairFilter === 'ALL' ? history : history.filter((r) => r.pair === pairFilter);
+  const items = history.filter((r) => {
+    if (pairFilter !== 'ALL' && r.pair !== pairFilter) return false;
+    if (tierFilter !== 'ALL') {
+      const tier = r.riskTier ?? getRiskTierForTimeframe(r.timeframe);
+      if (tier !== tierFilter) return false;
+    }
+    return true;
+  });
 
   const dayKey = `${referenceDate.getFullYear()}-${String(referenceDate.getMonth() + 1).padStart(2, '0')}-${String(referenceDate.getDate()).padStart(2, '0')}`;
   const monthKey = `${referenceDate.getFullYear()}-${String(referenceDate.getMonth() + 1).padStart(2, '0')}`;
@@ -757,7 +807,8 @@ export function createSeedState(now: Date = new Date()): AppPersistedState {
   ];
 
   return {
-    version: 2,
+    version: 3,
+    slots: createEmptySlots(),
     pairs: {
       XAUUSD: { lockedSetup: null, lastScannedCandleTime: 0 },
       WTI: { lockedSetup: null, lastScannedCandleTime: 0 },

@@ -1,18 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { Bell, RefreshCw, Send } from 'lucide-react';
 import { FtrLiveChart } from './components/FtrLiveChart';
 import { HistoryTable } from './components/HistoryTable';
 import { SignalPanel } from './components/SignalPanel';
 import { SopFtrView } from './components/SopFtrView';
 import { TradingViewOandaChart } from './components/TradingViewOandaChart';
 import {
-  advanceLockedSetup,
-  appendClosedHistory,
   calculateWinrateStats,
-  detectFreshFtrSetup,
   formatPips,
   formatPrice,
   getLatestFiveHistory,
+  makeSlotKey,
 } from './lib/ftrEngine';
 import { loadPersistedState, savePersistedState } from './lib/storage';
 import type {
@@ -23,6 +21,10 @@ import type {
   NavTab,
   PairKey,
   RiskConfig,
+  RiskTier,
+  ScannerTimeframe,
+  ServerFtrState,
+  TelegramStatus,
   TimeframeKey,
 } from './lib/types';
 
@@ -30,6 +32,12 @@ const PAIR_LABELS: Record<PairKey, { short: string; full: string }> = {
   XAUUSD: { short: 'XAUUSD', full: 'Emas Spot · OANDA' },
   WTI: { short: 'WTI', full: 'Minyak Mentah · OANDA' },
 };
+
+const TF_OPTIONS: Array<{ tf: TimeframeKey; label: string; badge?: string; tier?: RiskTier }> = [
+  { tf: 'M5', label: 'M5', badge: 'High Risk', tier: 'high' },
+  { tf: 'M15', label: 'M15', badge: 'Low Risk', tier: 'low' },
+  { tf: 'M1', label: 'M1' },
+];
 
 interface PairRuntime {
   candles: Candle[];
@@ -82,22 +90,19 @@ export default function App() {
   const [timeframe, setTimeframe] = useState<TimeframeKey>('M5');
   const [chartSource, setChartSource] = useState<ChartSource>('ftr');
   const [historyFilter, setHistoryFilter] = useState<'ALL' | PairKey>('ALL');
+  const [tierFilter, setTierFilter] = useState<'ALL' | RiskTier>('ALL');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [eventBanner, setEventBanner] = useState<string | null>(null);
 
   const [persisted, setPersisted] = useState<AppPersistedState>(() => loadPersistedState());
   const [runtime, setRuntime] = useState<Record<PairKey, PairRuntime>>(INITIAL_RUNTIME);
-
-  // Refs prevent stale closures inside 1-second tick interval
-  const persistedRef = useRef(persisted);
-  persistedRef.current = persisted;
+  const [tgStatus, setTgStatus] = useState<TelegramStatus | null>(null);
+  const [tgMenuOpen, setTgMenuOpen] = useState(false);
+  const [tgBusy, setTgBusy] = useState(false);
 
   const timeframeRef = useRef(timeframe);
   timeframeRef.current = timeframe;
-
-  const runtimeRef = useRef(runtime);
-  runtimeRef.current = runtime;
 
   const bannerTimerRef = useRef<number | null>(null);
 
@@ -107,168 +112,157 @@ export default function App() {
     bannerTimerRef.current = window.setTimeout(() => setEventBanner(null), 6000);
   }, []);
 
-  // Persist locked non-repainting setups, history, and risk config automatically
   useEffect(() => {
     savePersistedState(persisted);
   }, [persisted]);
 
-  // Process a live price tick through the strict non-repainting FTR lock state machine
-  const evaluateLockState = useCallback(
-    (targetPair: PairKey, price: number, candles: Candle[], tf: TimeframeKey) => {
-      if (candles.length < 12 || !Number.isFinite(price) || price <= 0) return;
+  // Fetch authoritative server-side FTR slots (M5 High Risk & M15 Low Risk) and history
+  const fetchServerState = useCallback(async () => {
+    try {
+      const res = await fetch('/api/ftr/state', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as ServerFtrState;
+      setPersisted((prev) => ({
+        ...prev,
+        slots: data.slots ?? prev.slots,
+        history: Array.isArray(data.history) ? data.history : prev.history,
+      }));
+    } catch {
+      // keep existing state on transient error
+    }
+  }, []);
 
-      const cur = persistedRef.current;
-      const existing = cur.pairs[targetPair].lockedSetup;
-      const nowIso = new Date().toISOString();
+  const fetchTelegramStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/telegram/status', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as TelegramStatus;
+      setTgStatus(data);
+    } catch {
+      // ignore
+    }
+  }, []);
 
-      // Case 1: No setup currently locked -> scan CLOSED candles once and lock 1 setup
-      if (!existing) {
-        const minAfter = cur.pairs[targetPair].lastScannedCandleTime;
-        const fresh = detectFreshFtrSetup(targetPair, tf, candles, nowIso, minAfter);
-        if (fresh) {
-          setPersisted((prev) => {
-            if (prev.pairs[targetPair].lockedSetup) return prev; // double-guard non-repaint
-            return {
-              ...prev,
-              pairs: {
-                ...prev.pairs,
-                [targetPair]: {
-                  lockedSetup: fresh,
-                  lastScannedCandleTime: prev.pairs[targetPair].lastScannedCandleTime,
-                },
-              },
-            };
-          });
-        }
-        return;
+  const handleToggleTelegramTier = async (tier: RiskTier) => {
+    if (!tgStatus || tgBusy) return;
+    setTgBusy(true);
+    try {
+      const next = { ...tgStatus.tiers, [tier]: !tgStatus.tiers[tier] };
+      const res = await fetch('/api/telegram/preferences', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { ok: boolean; tiers: Record<RiskTier, boolean> };
+        setTgStatus((prev) => (prev ? { ...prev, tiers: data.tiers } : prev));
+        showNotice(
+          `Notifikasi Telegram ${tier === 'high' ? 'High Risk (M5)' : 'Low Risk (M15)'} ${data.tiers[tier] ? 'diaktifkan' : 'dimatikan'}.`,
+        );
       }
+    } finally {
+      setTgBusy(false);
+    }
+  };
 
-      // Case 2: Already locked -> advance FTB / SL / TP without ever altering levels
-      const res = advanceLockedSetup(existing, price, nowIso);
-      if (!res.changed) return;
-
-      if (res.closedRecord) {
-        const rec = res.closedRecord;
-        // Unlock & immediately search for a fresh setup after this candle time
-        const closedCandleTime = candles[candles.length - 1]?.time ?? 0;
-        const nextFresh = detectFreshFtrSetup(targetPair, tf, candles, nowIso, closedCandleTime);
-        setPersisted((prev) => ({
-          ...prev,
-          history: appendClosedHistory(prev.history, rec),
-          pairs: {
-            ...prev.pairs,
-            [targetPair]: {
-              lockedSetup: nextFresh,
-              lastScannedCandleTime: closedCandleTime,
-            },
-          },
-        }));
-
-        if (rec.outcome === 'WIN') {
-          showNotice(`${targetPair} mencapai TP (${formatPips(rec.pips)}). Setup baharu dikunci.`);
-        } else if (rec.outcome === 'LOSS') {
-          showNotice(`${targetPair} terkena SL (${formatPips(rec.pips)}). Setup baharu dikunci.`);
-        } else {
-          showNotice(`${targetPair} melepasi TP sebelum FTB. Setup baharu dikunci.`);
-        }
-      } else if (res.nextSetup) {
-        // Transitioned WAITING_FTB -> ACTIVE (zone touched for first time)
-        const updatedSetup = res.nextSetup;
-        setPersisted((prev) => ({
-          ...prev,
-          pairs: {
-            ...prev.pairs,
-            [targetPair]: {
-              ...prev.pairs[targetPair],
-              lockedSetup: updatedSetup,
-            },
-          },
-        }));
-        showNotice(`${targetPair} FTB dicetuskan — Posisi ${updatedSetup.direction} kini aktif.`);
-      }
-    },
-    [showNotice],
-  );
+  const handleTestTelegram = async () => {
+    if (tgBusy) return;
+    setTgBusy(true);
+    try {
+      const res = await fetch('/api/telegram/test', { method: 'POST' });
+      const data = (await res.json()) as { ok: boolean; message: string };
+      showNotice(data.ok ? 'Ujian mesej Telegram berjaya dihantar!' : data.message);
+    } catch {
+      showNotice('Gagal menghantar ujian Telegram.');
+    } finally {
+      setTgBusy(false);
+    }
+  };
 
   // Fetch real live market snapshot for a pair + timeframe
-  const fetchPairMarket = useCallback(
-    async (targetPair: PairKey, targetTf: TimeframeKey, manual = false) => {
-      if (manual) setIsRefreshing(true);
-      try {
-        const res = await fetch(`/api/market?pair=${targetPair}&timeframe=${targetTf}`, {
-          cache: 'no-store',
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = (await res.json()) as MarketSnapshot;
+  const fetchPairMarket = useCallback(async (targetPair: PairKey, targetTf: TimeframeKey, manual = false) => {
+    if (manual) setIsRefreshing(true);
+    try {
+      const res = await fetch(`/api/market?pair=${targetPair}&timeframe=${targetTf}`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as MarketSnapshot;
 
-        setErrorMsg(null);
-        setRuntime((prev) => {
-          const prevPair = prev[targetPair];
-          const nextPrice = data.price;
-          const dir: 'up' | 'down' | 'flat' =
-            nextPrice > prevPair.livePrice
-              ? 'up'
-              : nextPrice < prevPair.livePrice
-                ? 'down'
-                : prevPair.lastTickDir;
-          return {
-            ...prev,
-            [targetPair]: {
-              candles: data.candles,
-              anchorPrice: nextPrice,
-              livePrice: nextPrice,
-              lastTickDir: dir,
-              dayChange: data.dayChange,
-              dayChangePct: data.dayChangePct,
-              source: data.source,
-              isLive: data.isLive,
-              updatedAt: data.updatedAt,
-              tickCount: prevPair.tickCount + 1,
-            },
-          };
-        });
+      setErrorMsg(null);
+      setRuntime((prev) => {
+        const prevPair = prev[targetPair];
+        const nextPrice = data.price;
+        const dir: 'up' | 'down' | 'flat' =
+          nextPrice > prevPair.livePrice
+            ? 'up'
+            : nextPrice < prevPair.livePrice
+              ? 'down'
+              : prevPair.lastTickDir;
+        return {
+          ...prev,
+          [targetPair]: {
+            candles: data.candles,
+            anchorPrice: nextPrice,
+            livePrice: nextPrice,
+            lastTickDir: dir,
+            dayChange: data.dayChange,
+            dayChangePct: data.dayChangePct,
+            source: data.source,
+            isLive: data.isLive,
+            updatedAt: data.updatedAt,
+            tickCount: prevPair.tickCount + 1,
+          },
+        };
+      });
+    } catch {
+      setErrorMsg('Sambungan suapan pasaran terganggu sementara. Carta meneruskan kemas kini tempatan.');
+    } finally {
+      if (manual) setIsRefreshing(false);
+    }
+  }, []);
 
-        evaluateLockState(targetPair, data.price, data.candles, targetTf);
-      } catch {
-        setErrorMsg('Sambungan suapan pasaran terganggu sementara. Carta meneruskan kemas kini tempatan.');
-      } finally {
-        if (manual) setIsRefreshing(false);
-      }
-    },
-    [evaluateLockState],
-  );
-
-  // Initial load for BOTH XAUUSD and WTI so switching pairs is instantaneous
   useEffect(() => {
     void fetchPairMarket('XAUUSD', timeframe);
     void fetchPairMarket('WTI', timeframe);
   }, [timeframe, fetchPairMarket]);
 
-  // Real-time 1-second sync straight from backend TradingView OANDA WebSocket cache (zero fake jitter)
+  useEffect(() => {
+    void fetchServerState();
+    void fetchTelegramStatus();
+    const stateId = window.setInterval(() => {
+      void fetchServerState();
+    }, 2500);
+    return () => window.clearInterval(stateId);
+  }, [fetchServerState, fetchTelegramStatus]);
+
   useEffect(() => {
     const id = window.setInterval(() => {
       void fetchPairMarket('XAUUSD', timeframeRef.current);
       void fetchPairMarket('WTI', timeframeRef.current);
-    }, 1000);
+    }, 1500);
     return () => window.clearInterval(id);
   }, [fetchPairMarket]);
 
   const activeRuntime = runtime[pair];
-  const activeSetup = persisted.pairs[pair].lockedSetup;
+  const scannerTfForChart: ScannerTimeframe = timeframe === 'M15' ? 'M15' : 'M5';
+  const activeSetup = persisted.slots[makeSlotKey(pair, scannerTfForChart)]?.lockedSetup ?? null;
+  const m5Setup = persisted.slots[makeSlotKey(pair, 'M5')]?.lockedSetup ?? null;
+  const m15Setup = persisted.slots[makeSlotKey(pair, 'M15')]?.lockedSetup ?? null;
 
   const statsAll = useMemo(
-    () => calculateWinrateStats(persisted.history, new Date(), 'ALL'),
+    () => calculateWinrateStats(persisted.history, new Date(), 'ALL', 'ALL'),
     [persisted.history],
   );
 
   const statsFiltered = useMemo(
-    () => calculateWinrateStats(persisted.history, new Date(), historyFilter),
-    [persisted.history, historyFilter],
+    () => calculateWinrateStats(persisted.history, new Date(), historyFilter, tierFilter),
+    [persisted.history, historyFilter, tierFilter],
   );
 
   const latestFive = useMemo(
-    () => getLatestFiveHistory(persisted.history, historyFilter),
-    [persisted.history, historyFilter],
+    () => getLatestFiveHistory(persisted.history, historyFilter, tierFilter),
+    [persisted.history, historyFilter, tierFilter],
   );
 
   const handleRiskChange = useCallback((next: RiskConfig) => {
@@ -278,14 +272,15 @@ export default function App() {
   const handleManualRefresh = () => {
     void fetchPairMarket('XAUUSD', timeframe, true);
     void fetchPairMarket('WTI', timeframe, true);
+    void fetchServerState();
+    void fetchTelegramStatus();
   };
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F7F9] text-[#0F172A]">
-      {/* Strict 3-Zone Top Bar Contract */}
+      {/* Top Bar */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-[#E4E7EC]">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4 sm:gap-8">
-          {/* Zone 1: Single-line brand wordmark */}
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3 sm:gap-6">
           <a
             href="#top"
             onClick={(e) => {
@@ -297,7 +292,6 @@ export default function App() {
             FTR Signal Desk
           </a>
 
-          {/* Zone 2: 3 clean single-line nav links */}
           <nav
             aria-label="Navigasi utama"
             className="hidden sm:flex items-center gap-6 text-[13.5px] font-medium text-[#64748B]"
@@ -337,19 +331,83 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: 1 primary action */}
-          <button
-            type="button"
-            onClick={handleManualRefresh}
-            disabled={isRefreshing}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[12.5px] font-medium text-white bg-[#0A0A0A] hover:bg-[#1E293B] disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
-            Segar Semula
-          </button>
+          <div className="flex items-center gap-2 relative">
+            <button
+              type="button"
+              onClick={() => setTgMenuOpen((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                tgStatus?.configured
+                  ? 'bg-[#ECFDF5] text-[#047857] border-[#A7F3D0] hover:bg-[#D1FAE5]'
+                  : 'bg-[#FAFAFB] text-[#64748B] border-[#E4E7EC] hover:bg-[#F1F5F9]'
+              }`}
+            >
+              <Bell className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Telegram {tgStatus?.configured ? 'Aktif' : 'Off'}</span>
+            </button>
+
+            {tgMenuOpen && (
+              <div className="absolute right-0 top-11 w-72 bg-white border border-[#E4E7EC] rounded-lg shadow-lg p-3.5 z-40 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-[13px] font-semibold text-[#0F172A]">Alert Telegram</span>
+                  <span
+                    className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
+                      tgStatus?.configured
+                        ? 'bg-[#ECFDF5] text-[#047857]'
+                        : 'bg-[#F1F5F9] text-[#64748B]'
+                    }`}
+                  >
+                    {tgStatus?.configured ? 'Disambung' : 'Belum Konfigurasi'}
+                  </span>
+                </div>
+
+                <div className="space-y-2 text-[12.5px]">
+                  <label className="flex items-center justify-between gap-2 cursor-pointer">
+                    <span className="text-[#334155]">High Risk (M5)</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(tgStatus?.tiers.high)}
+                      disabled={tgBusy || !tgStatus?.configured}
+                      onChange={() => void handleToggleTelegramTier('high')}
+                      className="w-4 h-4 accent-[#0A0A0A] cursor-pointer"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 cursor-pointer">
+                    <span className="text-[#334155]">Low Risk (M15)</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(tgStatus?.tiers.low)}
+                      disabled={tgBusy || !tgStatus?.configured}
+                      onChange={() => void handleToggleTelegramTier('low')}
+                      className="w-4 h-4 accent-[#0A0A0A] cursor-pointer"
+                    />
+                  </label>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={tgBusy || !tgStatus?.configured}
+                  onClick={() => void handleTestTelegram()}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-white bg-[#0A0A0A] hover:bg-[#1E293B] disabled:opacity-50 rounded-md transition-colors cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                  Hantar Ujian Telegram
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={handleManualRefresh}
+              disabled={isRefreshing}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[12.5px] font-medium text-white bg-[#0A0A0A] hover:bg-[#1E293B] disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
+              Segar Semula
+            </button>
+          </div>
         </div>
 
-        {/* Compact mobile tab strip (only below sm breakpoint) */}
+        {/* Compact mobile tab strip */}
         <nav
           aria-label="Navigasi mudah alih"
           className="flex sm:hidden items-center border-t border-[#ECEEF2] bg-white px-2"
@@ -376,9 +434,8 @@ export default function App() {
       </header>
 
       <main id="top" className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-4 sm:py-5 space-y-4">
-        {/* Workspace Control Bar: Pair Selector (XAUUSD & WTI only), Timeframe, Chart Source */}
+        {/* Workspace Control Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-[#E4E7EC] rounded-lg px-3.5 py-2.5">
-          {/* Pair switcher with live streaming quotes */}
           <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Pilih pasangan forex">
             {(['XAUUSD', 'WTI'] as PairKey[]).map((key) => {
               const rt = runtime[key];
@@ -422,25 +479,35 @@ export default function App() {
             })}
           </div>
 
-          {/* Right controls: Timeframe & Chart Source toggle */}
           <div className="flex flex-wrap items-center gap-2">
             <div
               className="inline-flex items-center gap-0.5 p-0.5 bg-[#F1F5F9] rounded-md"
               role="group"
               aria-label="Pilih jangka masa"
             >
-              {(['M1', 'M5', 'M15'] as TimeframeKey[]).map((tf) => (
+              {TF_OPTIONS.map((opt) => (
                 <button
-                  key={tf}
+                  key={opt.tf}
                   type="button"
-                  onClick={() => setTimeframe(tf)}
-                  className={`px-2.5 py-1 text-[12px] font-mono font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    timeframe === tf
+                  onClick={() => setTimeframe(opt.tf)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[12px] font-mono font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    timeframe === opt.tf
                       ? 'bg-white text-[#0F172A] shadow-xs'
                       : 'text-[#64748B] hover:text-[#0F172A]'
                   }`}
                 >
-                  {tf}
+                  <span>{opt.label}</span>
+                  {opt.badge && (
+                    <span
+                      className={`font-sans text-[10px] font-semibold px-1.5 py-0.2 rounded-full ${
+                        opt.tier === 'high'
+                          ? 'bg-[#FEF3C7] text-[#B45309]'
+                          : 'bg-[#ECFDF5] text-[#047857]'
+                      }`}
+                    >
+                      {opt.badge}
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
@@ -482,7 +549,73 @@ export default function App() {
           </div>
         </div>
 
-        {/* Transient event / error notifications */}
+        {/* Dual-Tier Setup Overview Strip for Active Pair (M5 High Risk & M15 Low Risk) */}
+        <section
+          aria-label="Ringkasan Setup M5 High Risk dan M15 Low Risk"
+          className="grid grid-cols-1 md:grid-cols-2 gap-3"
+        >
+          {([
+            { tf: 'M5' as ScannerTimeframe, tier: 'high' as RiskTier, title: 'High Risk · M5', setup: m5Setup },
+            { tf: 'M15' as ScannerTimeframe, tier: 'low' as RiskTier, title: 'Low Risk · M15', setup: m15Setup },
+          ]).map((card) => {
+            const selected = scannerTfForChart === card.tf;
+            return (
+              <button
+                key={card.tf}
+                type="button"
+                onClick={() => setTimeframe(card.tf)}
+                className={`text-left bg-white rounded-lg border px-4 py-3 transition-colors cursor-pointer ${
+                  selected
+                    ? 'border-[#0F172A] ring-1 ring-[#0F172A]/10'
+                    : 'border-[#E4E7EC] hover:border-[#CBD5E1]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                      card.tier === 'high'
+                        ? 'bg-[#FEF3C7] text-[#B45309]'
+                        : 'bg-[#ECFDF5] text-[#047857]'
+                    }`}
+                  >
+                    {card.title}
+                  </span>
+                  <span className="text-[11.5px] text-[#64748B] font-mono">
+                    {card.setup
+                      ? card.setup.status === 'ACTIVE'
+                        ? 'FTB Aktif'
+                        : 'Menunggu FTB'
+                      : 'Mengimbas...'}
+                  </span>
+                </div>
+                {card.setup ? (
+                  <div className="mt-2 flex flex-wrap items-baseline justify-between gap-2">
+                    <div className="flex items-baseline gap-2">
+                      <span
+                        className={`text-[16px] font-display font-bold ${
+                          card.setup.direction === 'BUY' ? 'text-[#0A0A0A]' : 'text-[#DB2777]'
+                        }`}
+                      >
+                        {card.setup.direction} {card.setup.pair}
+                      </span>
+                      <span className="text-[12px] text-[#64748B]">{card.setup.pattern}</span>
+                    </div>
+                    <div className="text-[12px] font-mono tabular-nums text-[#334155]">
+                      Entry {formatPrice(card.setup.pair, card.setup.entryPrice)} · SL{' '}
+                      {formatPrice(card.setup.pair, card.setup.stopLoss)} · TP{' '}
+                      {formatPrice(card.setup.pair, card.setup.takeProfit)}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-2 text-[12.5px] text-[#64748B]">
+                    Menunggu pengesahan candle tertutup {card.tf} untuk {pair}.
+                  </div>
+                )}
+              </button>
+            );
+          })}
+        </section>
+
         {eventBanner && (
           <div
             role="status"
@@ -507,7 +640,7 @@ export default function App() {
           </div>
         )}
 
-        {/* 4-Column Full-Width KPI Strip */}
+        {/* 4-Column KPI Strip */}
         <section
           aria-label="Ringkasan Winrate dan Pips"
           className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-[#E4E7EC] rounded-lg divide-y lg:divide-y-0 divide-x divide-[#ECEEF2] overflow-hidden"
@@ -558,7 +691,9 @@ export default function App() {
           </div>
 
           <div className="px-4 py-3">
-            <div className="text-[12px] text-[#64748B]">Setup Dikunci ({pair})</div>
+            <div className="text-[12px] text-[#64748B]">
+              Setup Dikunci ({pair} · {scannerTfForChart === 'M15' ? 'Low Risk' : 'High Risk'})
+            </div>
             <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
               {activeSetup ? (
                 <>
@@ -581,10 +716,8 @@ export default function App() {
           </div>
         </section>
 
-        {/* Active View Content */}
         {navTab === 'chart' && (
           <>
-            {/* Dominant Chart + Locked Signal Side Panel */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
               <div className="lg:col-span-8 xl:col-span-9 bg-white border border-[#E4E7EC] rounded-lg overflow-hidden flex flex-col min-h-[420px] lg:min-h-[555px]">
                 {chartSource === 'ftr' ? (
@@ -614,11 +747,12 @@ export default function App() {
               </div>
             </div>
 
-            {/* History 5 Setup Table directly below chart workspace */}
             <HistoryTable
               items={latestFive}
               pairFilter={historyFilter}
               onChangeFilter={setHistoryFilter}
+              tierFilter={tierFilter}
+              onChangeTierFilter={setTierFilter}
               stats={statsFiltered}
             />
           </>
@@ -629,6 +763,8 @@ export default function App() {
             items={latestFive}
             pairFilter={historyFilter}
             onChangeFilter={setHistoryFilter}
+            tierFilter={tierFilter}
+            onChangeTierFilter={setTierFilter}
             stats={statsFiltered}
             expanded
           />
@@ -637,11 +773,10 @@ export default function App() {
         {navTab === 'sop' && <SopFtrView pair={pair} setup={activeSetup} />}
       </main>
 
-      {/* Clean Quiet Footer */}
       <footer className="mt-6 border-t border-[#E4E7EC] bg-white">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#64748B]">
           <span>
-            FTR Signal Desk · XAUUSD &amp; WTI · Suapan: {activeRuntime.source}
+            FTR Signal Desk · XAUUSD &amp; WTI · M5 High Risk &amp; M15 Low Risk · Suapan: {activeRuntime.source}
           </span>
           <span>
             Nota: Dagangan forex &amp; komoditi mempunyai risiko tinggi. Gunakan pengurusan risiko berdisiplin.

@@ -5,6 +5,8 @@ import {
   calculatePositionSize,
   formatPips,
   formatPrice,
+  getRiskLabelForTimeframe,
+  getRiskTierForTimeframe,
   priceDiffToPips,
 } from '../lib/ftrEngine';
 import type { FtrSetup, PairKey, RiskConfig } from '../lib/types';
@@ -61,11 +63,21 @@ export function SignalPanel({
             <Lock className="w-3.5 h-3.5 text-[#0F172A]" aria-hidden="true" />
             1 Setup Dikunci · Non-Repaint
           </span>
-          {setup && (
-            <span className="font-mono tabular-nums text-[11px] text-[#64748B]">
-              {setup.timeframe}
-            </span>
-          )}
+          {setup && (() => {
+            const tier = setup.riskTier ?? getRiskTierForTimeframe(setup.timeframe);
+            const label = setup.riskLabel ?? getRiskLabelForTimeframe(setup.timeframe);
+            return (
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold whitespace-nowrap ${
+                  tier === 'high'
+                    ? 'bg-[#FEF3C7] text-[#B45309] border border-[#FDE68A]'
+                    : 'bg-[#ECFDF5] text-[#047857] border border-[#A7F3D0]'
+                }`}
+              >
+                {label}
+              </span>
+            );
+          })()}
         </div>
 
         {setup ? (

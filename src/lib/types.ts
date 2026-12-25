@@ -1,5 +1,8 @@
 export type PairKey = 'XAUUSD' | 'WTI';
 export type TimeframeKey = 'M1' | 'M5' | 'M15';
+export type ScannerTimeframe = 'M5' | 'M15';
+export type RiskTier = 'high' | 'low';
+export type SlotKey = 'XAUUSD:M5' | 'XAUUSD:M15' | 'WTI:M5' | 'WTI:M15';
 export type SetupDirection = 'BUY' | 'SELL';
 export type SetupStatus = 'WAITING_FTB' | 'ACTIVE';
 export type SetupOutcome = 'WIN' | 'LOSS' | 'MISSED_TP';
@@ -31,10 +34,29 @@ export interface MarketSnapshot {
   candles: Candle[];
 }
 
+export interface MarketFeedStatus {
+  mode: 'tradingview_oanda' | 'connecting';
+  environment: 'tradingview';
+  message: string;
+  wsConnected: boolean;
+  xauLive: boolean;
+  wtiLive: boolean;
+  updatedAt: number;
+}
+
+export interface TelegramStatus {
+  configured: boolean;
+  hasToken: boolean;
+  hasChatId: boolean;
+  tiers: Record<RiskTier, boolean>;
+}
+
 export interface FtrSetup {
   id: string;
   pair: PairKey;
   timeframe: TimeframeKey;
+  riskTier: RiskTier;
+  riskLabel: string;
   direction: SetupDirection;
   pattern: 'DBR' | 'RBD';
   status: SetupStatus;
@@ -69,6 +91,8 @@ export interface ClosedSetupRecord {
   id: string;
   pair: PairKey;
   timeframe: TimeframeKey;
+  riskTier?: RiskTier;
+  riskLabel?: string;
   direction: SetupDirection;
   pattern: 'DBR' | 'RBD';
   entryPrice: number;
@@ -115,9 +139,16 @@ export interface PairState {
   lastScannedCandleTime: number;
 }
 
+export interface ServerFtrState {
+  slots: Record<SlotKey, PairState>;
+  history: ClosedSetupRecord[];
+  updatedAt: string;
+}
+
 export interface AppPersistedState {
   version: number;
   pairs: Record<PairKey, PairState>;
+  slots: Record<SlotKey, PairState>;
   history: ClosedSetupRecord[]; // newest first, up to 200 stored, top 5 displayed
   riskConfig: RiskConfig;
 }
