@@ -158,10 +158,147 @@ export interface NewsStatus {
   note?: string;
 }
 
+/** Parse TradingView economic calendar JSON ({ result: [...] } or a bare array); keep US + importance 1 (High / red). */
+export function parseTradingViewUsdHighImpactEvents(raw: unknown): UsdNewsEvent[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object' && Array.isArray((raw as { result?: unknown }).result)
+      ? ((raw as { result: unknown[] }).result)
+      : null;
+  if (!list) return [];
+  const out: UsdNewsEvent[] = [];
+  for (const item of list) {
+    const e = item as { title?: unknown; country?: unknown; currency?: unknown; importance?: unknown; date?: unknown };
+    if (!e || typeof e !== 'object') continue;
+    const country = String(e.country ?? '').toUpperCase();
+    const currency = String(e.currency ?? '').toUpperCase();
+    if (country !== 'US' && currency !== 'USD') continue;
+    if (country && country !== 'US') continue;
+    if (Number(e.importance) !== 1) continue;
+    const t = typeof e.date === 'string' ? Date.parse(e.date) : typeof e.date === 'number' ? e.date : NaN;
+    if (!Number.isFinite(t)) continue;
+    out.push({ title: String(e.title ?? 'USD High Impact'), timeMs: t, timeMyt: formatMyt(t) });
+  }
+  return dedupeNews(out);
+}
+
+function dedupeNews(events: UsdNewsEvent[]): UsdNewsEvent[] {
+  const seen = new Set<string>();
+  return events
+    .sort((a, b) => a.timeMs - b.timeMs)
+    .filter((e) => {
+      const k = `${e.timeMs}|${e.title}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+}
+
+export const NEWS_LOOKBACK_MS = 24 * 3600_000;
+/** Look ahead far enough to include the next red-news cluster across holiday weeks (covers the requested +7d window). */
+export const NEWS_LOOKAHEAD_MS = 21 * 86400_000;
+
+export function tradingViewCalendarUrl(nowMs: number): string {
+  const from = new Date(nowMs - NEWS_LOOKBACK_MS).toISOString();
+  const to = new Date(nowMs + NEWS_LOOKAHEAD_MS).toISOString();
+  return `https://economic-calendar.tradingview.com/events?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&countries=US`;
+}
+
+export const TRADINGVIEW_CALENDAR_HEADERS: Record<string, string> = {
+  Origin: 'https://www.tradingview.com',
+  Referer: 'https://www.tradingview.com/',
+  Accept: 'application/json',
+  'User-Agent': 'Mozilla/5.0',
+};
+
+export const FOREXFACTORY_CALENDAR_URLS = [
+  'https://nfs.faireconomy.media/ff_calendar_thisweek.json',
+  'https://nfs.faireconomy.media/ff_calendar_nextweek.json',
+];
+
+export type NewsJsonFetcher = (
+  url: string,
+  headers: Record<string, string>,
+) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>;
+
+export interface UsdNewsLoadResult {
+  ok: boolean;
+  source: string;
+  events: UsdNewsEvent[];
+  errors: string[];
+}
+
+function isTradingViewPayload(data: unknown): boolean {
+  if (Array.isArray(data)) return true;
+  return Boolean(data && typeof data === 'object' && Array.isArray((data as { result?: unknown }).result));
+}
+
+/**
+ * Load USD high-impact events. TradingView is primary; ForexFactory is the fallback.
+ * A HTTP 200 with a valid payload wins even when that window has zero red events.
+ * Never throws: if both sources fail, ok is false and the caller keeps its cache.
+ */
+export async function loadUsdRedNews(fetcher: NewsJsonFetcher, nowMs = Date.now()): Promise<UsdNewsLoadResult> {
+  const errors: string[] = [];
+  try {
+    const res = await fetcher(tradingViewCalendarUrl(nowMs), TRADINGVIEW_CALENDAR_HEADERS);
+    if (!res.ok) {
+      errors.push(`TradingView HTTP ${res.status}`);
+    } else {
+      const data = await res.json();
+      if (!isTradingViewPayload(data)) {
+        errors.push('TradingView payload tidak sah');
+      } else {
+        return {
+          ok: true,
+          source: 'TradingView economic calendar (USD High impact)',
+          events: parseTradingViewUsdHighImpactEvents(data),
+          errors,
+        };
+      }
+    }
+  } catch (err) {
+    errors.push(`TradingView ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const collected: UsdNewsEvent[] = [];
+  let ffOk = 0;
+  for (const url of FOREXFACTORY_CALENDAR_URLS) {
+    try {
+      const res = await fetcher(url, { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' });
+      if (!res.ok) {
+        errors.push(`ForexFactory HTTP ${res.status}`);
+        if (url === FOREXFACTORY_CALENDAR_URLS[0]) break;
+        continue;
+      }
+      const data = await res.json();
+      if (!Array.isArray(data)) {
+        errors.push('ForexFactory payload tidak sah');
+        if (url === FOREXFACTORY_CALENDAR_URLS[0]) break;
+        continue;
+      }
+      collected.push(...parseUsdHighImpactEvents(data));
+      ffOk += 1;
+    } catch (err) {
+      errors.push(`ForexFactory ${err instanceof Error ? err.message : String(err)}`);
+      if (url === FOREXFACTORY_CALENDAR_URLS[0]) break;
+    }
+  }
+  if (ffOk > 0) {
+    return {
+      ok: true,
+      source: 'ForexFactory weekly JSON (USD High impact)',
+      events: dedupeNews(collected),
+      errors,
+    };
+  }
+  return { ok: false, source: '', events: [], errors };
+}
+
 export function computeNewsStatus(
   events: UsdNewsEvent[],
   nowMs: number,
-  opts: { available: boolean; fetchedAt?: string | null; note?: string } = { available: true },
+  opts: { available: boolean; fetchedAt?: string | null; note?: string; source?: string } = { available: true },
 ): NewsStatus {
   const sorted = [...events].sort((a, b) => a.timeMs - b.timeMs);
   const hit = sorted.find((e) => Math.abs(nowMs - e.timeMs) <= NEWS_WINDOW_MS) ?? null;
@@ -177,7 +314,7 @@ export function computeNewsStatus(
     previousEvent: prev ? { ...prev, minutesSince: Math.round((nowMs - prev.timeMs) / 60_000) } : null,
     upcoming: sorted.filter((e) => e.timeMs >= nowMs - NEWS_WINDOW_MS).slice(0, 12),
     fetchedAt: opts.fetchedAt ?? null,
-    source: 'ForexFactory weekly JSON (USD High impact)',
+    source: opts.source || 'TradingView economic calendar (USD High impact)',
     ...(opts.note ? { note: opts.note } : {}),
   };
 }

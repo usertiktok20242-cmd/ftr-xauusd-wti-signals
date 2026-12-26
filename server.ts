@@ -28,7 +28,7 @@ import {
   formatLotRecommendationLine,
   historyToCsv,
   mergeHistory,
-  parseUsdHighImpactEvents,
+  loadUsdRedNews,
   recommendLotForSetup,
   sanitizeRiskUsc,
   type NewsStatus,
@@ -648,13 +648,9 @@ function saveServerFtrState(): void {
 }
 
 // ---------------------------------------------------------------------------
-// USD Red News Filter (±30 minutes) — ForexFactory free weekly JSON, cached
+// USD Red News Filter (±30 minutes) — TradingView calendar, ForexFactory fallback, cached
 // ---------------------------------------------------------------------------
 
-const NEWS_URLS = [
-  'https://nfs.faireconomy.media/ff_calendar_thisweek.json',
-  'https://nfs.faireconomy.media/ff_calendar_nextweek.json',
-];
 const NEWS_CACHE_FILE = path.resolve(DATA_DIR, 'usd-news-cache.json');
 const NEWS_REFRESH_MS = 45 * 60_000;
 const NEWS_RETRY_MS = 10 * 60_000;
@@ -663,6 +659,7 @@ let usdNewsEvents: UsdNewsEvent[] = [];
 let usdNewsFetchedAt: string | null = null;
 let usdNewsFetchedMs = 0;
 let usdNewsLastError: string | null = null;
+let usdNewsSource = 'TradingView economic calendar (USD High impact)';
 let usdNewsFetching = false;
 
 try {
@@ -674,22 +671,29 @@ try {
       );
       usdNewsFetchedAt = typeof cached.fetchedAt === 'string' ? cached.fetchedAt : null;
       usdNewsFetchedMs = usdNewsFetchedAt ? Date.parse(usdNewsFetchedAt) || 0 : 0;
+      if (typeof (cached as { source?: unknown }).source === 'string' && (cached as { source: string }).source) {
+        usdNewsSource = (cached as { source: string }).source;
+      }
     }
   }
 } catch {
   // No cache
 }
 
-async function fetchJsonWithTimeout(url: string, timeoutMs = 12_000): Promise<unknown> {
+async function fetchNewsJson(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs = 12_000,
+): Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
-      headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
-      signal: ctrl.signal,
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return (await res.json()) as unknown;
+    const res = await fetch(url, { headers, signal: ctrl.signal });
+    return {
+      ok: res.ok,
+      status: res.status,
+      json: async () => (await res.json()) as unknown,
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -701,45 +705,41 @@ async function refreshUsdNews(force = false): Promise<void> {
   if (!force && usdNewsFetchedMs && age < NEWS_REFRESH_MS) return;
   usdNewsFetching = true;
   try {
-    const collected: UsdNewsEvent[] = [];
-    let okCount = 0;
-    let lastErr = '';
-    for (const url of NEWS_URLS) {
-      try {
-        const data = await fetchJsonWithTimeout(url);
-        collected.push(...parseUsdHighImpactEvents(data));
-        okCount += 1;
-      } catch (err) {
-        lastErr = err instanceof Error ? err.message : String(err);
-        if (url === NEWS_URLS[0]) break; // this-week feed failed: keep old cache
-      }
-    }
-    if (okCount === 0) {
-      usdNewsLastError = lastErr || 'fetch failed';
+    const loaded = await loadUsdRedNews(fetchNewsJson);
+    if (!loaded.ok) {
+      usdNewsLastError = loaded.errors.join('; ') || 'fetch failed';
       console.warn(`[News] Kalendar berita USD tidak tersedia (${usdNewsLastError}); guna cache lama jika ada.`);
       return;
     }
-    // Keep previously cached events that are older than the new feed window (e.g. earlier this week
-    // after a week rollover) only if still within the last 2 days, plus all new events.
-    const merged = parseUsdHighImpactEvents(
-      collected.map((e) => ({ title: e.title, country: 'USD', impact: 'High', date: new Date(e.timeMs).toISOString() })),
-    );
+    const merged = loaded.events;
     const minNew = merged.length ? merged[0].timeMs : Infinity;
     const kept = usdNewsEvents.filter((e) => e.timeMs < minNew && e.timeMs > Date.now() - 2 * 86400_000);
-    usdNewsEvents = [...kept, ...merged].sort((a, b) => a.timeMs - b.timeMs);
+    const seen = new Set<string>();
+    usdNewsEvents = [...kept, ...merged]
+      .sort((a, b) => a.timeMs - b.timeMs)
+      .filter((e) => {
+        const k = `${e.timeMs}|${e.title}`;
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
     usdNewsFetchedAt = new Date().toISOString();
     usdNewsFetchedMs = Date.now();
     usdNewsLastError = null;
+    usdNewsSource = loaded.source;
     try {
       ensureDataDir();
-      fs.writeFileSync(NEWS_CACHE_FILE, JSON.stringify({ events: usdNewsEvents, fetchedAt: usdNewsFetchedAt }), {
-        mode: 0o600,
-      });
+      fs.writeFileSync(
+        NEWS_CACHE_FILE,
+        JSON.stringify({ events: usdNewsEvents, fetchedAt: usdNewsFetchedAt, source: usdNewsSource }),
+        { mode: 0o600 },
+      );
     } catch {
       // memory only
     }
   } catch (err) {
     usdNewsLastError = err instanceof Error ? err.message : String(err);
+    console.warn(`[News] Ralat kalendar berita USD (${usdNewsLastError}); imbasan diteruskan.`);
   } finally {
     usdNewsFetching = false;
   }
@@ -752,6 +752,7 @@ function getNewsStatus(nowMs = Date.now()): NewsStatus {
   return computeNewsStatus(usdNewsEvents, nowMs, {
     available,
     fetchedAt: usdNewsFetchedAt,
+    source: usdNewsSource,
     note: available
       ? undefined
       : `Kalendar berita USD tidak tersedia${usdNewsLastError ? ` (${usdNewsLastError})` : ''} — tapisan berita tidak digunakan.`,

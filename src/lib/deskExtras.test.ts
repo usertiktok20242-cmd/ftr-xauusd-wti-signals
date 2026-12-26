@@ -8,7 +8,10 @@ import {
   conservativeSlDistance,
   historyToCsv,
   mergeHistory,
+  loadUsdRedNews,
+  parseTradingViewUsdHighImpactEvents,
   parseUsdHighImpactEvents,
+  tradingViewCalendarUrl,
   recommendLot,
   recommendLotForSetup,
   sanitizeRiskUsc,
@@ -190,4 +193,78 @@ test('CSV export has required headers, MYT times and rows', () => {
   assert.equal(lines.length, 3);
   assert.match(lines[1], /^a,24\/12 10:00 MYT,XAUUSD,M15,Low Risk \(M15\),SELL,TP \(Win\),3630\.000 - 3632\.000,3636\.000,3620\.000,110\.0,Ya,24\/12 12:30 MYT$/);
   assert.match(lines[2], /Missed TP/);
+});
+
+test('TradingView calendar parser keeps US importance 1 only, inside a rolling URL window', () => {
+  const payload = {
+    status: 'ok',
+    result: [
+      { title: 'Non Farm Payrolls', country: 'US', currency: 'USD', importance: 1, date: '2027-01-08T13:30:00.000Z' },
+      { title: 'Unemployment Rate', country: 'US', currency: 'USD', importance: '1', date: '2027-01-08T13:30:00.000Z' },
+      { title: 'Initial Jobless Claims', country: 'US', currency: 'USD', importance: 0, date: '2026-12-31T13:30:00.000Z' },
+      { title: 'Low', country: 'US', importance: -1, date: '2026-12-30T15:00:00.000Z' },
+      { title: 'ECB', country: 'EU', currency: 'EUR', importance: 1, date: '2027-01-08T13:30:00.000Z' },
+      { title: 'Non Farm Payrolls', country: 'US', importance: 1, date: '2027-01-08T13:30:00.000Z' },
+    ],
+  };
+  const events = parseTradingViewUsdHighImpactEvents(payload);
+  assert.deepEqual(events.map((e) => e.title), ['Non Farm Payrolls', 'Unemployment Rate']);
+  assert.equal(events[0].timeMyt, '08/01 21:30 MYT');
+  const now = Date.parse('2026-12-26T11:38:00.000Z');
+  const url = tradingViewCalendarUrl(now);
+  assert.match(url, /^https:\/\/economic-calendar\.tradingview\.com\/events\?/);
+  assert.match(url, /countries=US/);
+  const from = decodeURIComponent(new URL(url).searchParams.get('from') || '');
+  const to = decodeURIComponent(new URL(url).searchParams.get('to') || '');
+  assert.equal(Date.parse(from), now - 24 * 3600_000);
+  assert.ok(Date.parse(to) >= now + 7 * 86400_000);
+});
+
+test('news loader uses TradingView when it returns 200, falls back to ForexFactory, and never throws', async () => {
+  const tvBody = {
+    status: 'ok',
+    result: [{ title: 'ISM Manufacturing PMI', country: 'US', importance: 1, date: '2027-01-05T15:00:00.000Z' }],
+  };
+  const ffBody = [
+    { title: 'Core PCE Price Index m/m', country: 'USD', impact: 'High', date: '2026-12-23T08:30:00-05:00' },
+    { title: 'CB Consumer Confidence', country: 'USD', impact: 'Medium', date: '2026-12-22T10:00:00-05:00' },
+  ];
+  const calls: string[] = [];
+  const okTv = await loadUsdRedNews(async (url, headers) => {
+    calls.push(url);
+    if (url.includes('tradingview')) {
+      assert.equal(headers.Origin, 'https://www.tradingview.com');
+      assert.equal(headers.Referer, 'https://www.tradingview.com/');
+      return { ok: true, status: 200, json: async () => tvBody };
+    }
+    throw new Error('ForexFactory should not be called');
+  }, Date.parse('2026-12-26T11:38:00.000Z'));
+  assert.equal(okTv.ok, true);
+  assert.match(okTv.source, /TradingView/);
+  assert.equal(okTv.events[0]?.title, 'ISM Manufacturing PMI');
+  assert.equal(calls.length, 1);
+
+  const emptyTv = await loadUsdRedNews(async (url) => {
+    if (url.includes('tradingview')) return { ok: true, status: 200, json: async () => ({ status: 'ok', result: [] }) };
+    throw new Error('no fallback needed');
+  });
+  assert.equal(emptyTv.ok, true);
+  assert.equal(emptyTv.events.length, 0);
+
+  const fallback = await loadUsdRedNews(async (url) => {
+    if (url.includes('tradingview')) return { ok: false, status: 429, json: async () => ({}) };
+    if (url.includes('thisweek')) return { ok: true, status: 200, json: async () => ffBody };
+    return { ok: false, status: 404, json: async () => ({}) };
+  });
+  assert.equal(fallback.ok, true);
+  assert.match(fallback.source, /ForexFactory/);
+  assert.deepEqual(fallback.events.map((e) => e.title), ['Core PCE Price Index m/m']);
+  assert.ok(fallback.errors.some((e) => e.includes('429')));
+
+  const bothFail = await loadUsdRedNews(async () => {
+    throw new Error('network down');
+  });
+  assert.equal(bothFail.ok, false);
+  assert.equal(bothFail.events.length, 0);
+  assert.ok(bothFail.errors.length >= 2);
 });
