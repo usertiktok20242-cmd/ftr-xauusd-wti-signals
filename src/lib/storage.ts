@@ -60,3 +60,26 @@ export function savePersistedState(state: AppPersistedState): void {
     // ignore storage quota errors
   }
 }
+
+// Mirror of server trade history so it survives Render free-tier restarts/redeploys.
+const HISTORY_BACKUP_KEY = 'ftr_signal_desk_history_backup_v1';
+
+export function loadHistoryBackup(): import('./types').ClosedSetupRecord[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(HISTORY_BACKUP_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(parsed) ? (parsed as import('./types').ClosedSetupRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveHistoryBackup(history: import('./types').ClosedSetupRecord[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(HISTORY_BACKUP_KEY, JSON.stringify(history.slice(0, 200)));
+  } catch {
+    // ignore quota errors
+  }
+}

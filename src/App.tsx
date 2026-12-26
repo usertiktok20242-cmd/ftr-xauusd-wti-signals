@@ -12,7 +12,8 @@ import {
   getLatestFiveHistory,
   makeSlotKey,
 } from './lib/ftrEngine';
-import { loadPersistedState, savePersistedState } from './lib/storage';
+import { loadHistoryBackup, loadPersistedState, saveHistoryBackup, savePersistedState } from './lib/storage';
+import { unionHistoryLocal } from './lib/deskExtras';
 import type {
   AppPersistedState,
   Candle,
@@ -23,8 +24,11 @@ import type {
   RiskConfig,
   RiskTier,
   ScannerTimeframe,
+  LotRecommendation,
   ServerFtrState,
   SetupDirection,
+  SlotKey,
+  UsdNewsStatus,
   TelegramStatus,
   TimeframeKey,
 } from './lib/types';
@@ -103,6 +107,11 @@ export default function App() {
     XAUUSD: null,
     WTI: null,
   });
+  const [newsStatus, setNewsStatus] = useState<UsdNewsStatus | null>(null);
+  const [riskUsc, setRiskUsc] = useState<number>(200);
+  const [riskInput, setRiskInput] = useState<string>('200');
+  const [lotRecs, setLotRecs] = useState<Partial<Record<SlotKey, LotRecommendation | null>>>({});
+  const historySyncBusyRef = useRef(false);
   const [tgMenuOpen, setTgMenuOpen] = useState(false);
   const [tgBusy, setTgBusy] = useState(false);
 
@@ -133,10 +142,40 @@ export default function App() {
           WTI: data.h1Direction.WTI ?? null,
         });
       }
+      if (data.news) setNewsStatus(data.news);
+      if (typeof data.riskUsc === 'number') setRiskUsc(data.riskUsc);
+      if (data.lotRecommendations) setLotRecs(data.lotRecommendations);
+
+      // Persistent history: mirror server history into localStorage, and restore the backup
+      // to the server when the server lost records (Render restart / redeploy).
+      const serverHistory = Array.isArray(data.history) ? data.history : [];
+      const backup = unionHistoryLocal(loadHistoryBackup(), loadPersistedState().history ?? []);
+      const serverIds = new Set(serverHistory.map((r) => r.id));
+      const missingOnServer = backup.filter((r) => r && typeof r.id === 'string' && !serverIds.has(r.id));
+      let merged = unionHistoryLocal(serverHistory, backup);
+      if (missingOnServer.length > 0 && !historySyncBusyRef.current) {
+        historySyncBusyRef.current = true;
+        try {
+          const syncRes = await fetch('/api/ftr/history/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ history: backup }),
+          });
+          if (syncRes.ok) {
+            const syncData = (await syncRes.json()) as { history?: ServerFtrState['history']; added?: number };
+            if (Array.isArray(syncData.history)) merged = unionHistoryLocal(syncData.history, backup);
+          }
+        } catch {
+          // retry on next poll
+        } finally {
+          historySyncBusyRef.current = false;
+        }
+      }
+      saveHistoryBackup(merged);
       setPersisted((prev) => ({
         ...prev,
         slots: data.slots ?? prev.slots,
-        history: Array.isArray(data.history) ? data.history : prev.history,
+        history: merged,
       }));
     } catch {
       // keep existing state on transient error
@@ -149,6 +188,10 @@ export default function App() {
       if (!res.ok) return;
       const data = (await res.json()) as TelegramStatus;
       setTgStatus(data);
+      if (typeof data.riskUsc === 'number') {
+        setRiskUsc(data.riskUsc);
+        setRiskInput(String(data.riskUsc));
+      }
     } catch {
       // ignore
     }
@@ -185,6 +228,35 @@ export default function App() {
       showNotice(data.ok ? 'Ujian mesej Telegram berjaya dihantar!' : data.message);
     } catch {
       showNotice('Gagal menghantar ujian Telegram.');
+    } finally {
+      setTgBusy(false);
+    }
+  };
+
+  const handleSaveRiskUsc = async () => {
+    const n = Number(riskInput);
+    if (!Number.isFinite(n) || n <= 0) {
+      showNotice('Sila masukkan nilai risiko USC yang sah (contoh 200).');
+      return;
+    }
+    setTgBusy(true);
+    try {
+      const res = await fetch('/api/telegram/preferences', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ riskUsc: n }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { riskUsc?: number };
+        if (typeof data.riskUsc === 'number') {
+          setRiskUsc(data.riskUsc);
+          setRiskInput(String(data.riskUsc));
+        }
+        showNotice('Risiko cadangan lot ditetapkan kepada ' + String(data.riskUsc ?? n) + ' USC.');
+        void fetchServerState();
+      }
+    } catch {
+      showNotice('Gagal menyimpan tetapan risiko.');
     } finally {
       setTgBusy(false);
     }
@@ -394,6 +466,43 @@ export default function App() {
                   </label>
                 </div>
 
+                <div className="space-y-1.5 border-t border-[#ECEEF2] pt-2.5">
+                  <label className="text-[12.5px] text-[#334155] font-medium" htmlFor="risk-usc-input">
+                    Risiko per setup (USC) untuk cadangan lot
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="risk-usc-input"
+                      type="number"
+                      min={1}
+                      step={10}
+                      value={riskInput}
+                      onChange={(e) => setRiskInput(e.target.value)}
+                      className="w-24 px-2 py-1 text-[12.5px] font-mono border border-[#E4E7EC] rounded-md"
+                      data-testid="risk-usc-input"
+                    />
+                    <button
+                      type="button"
+                      disabled={tgBusy}
+                      onClick={() => void handleSaveRiskUsc()}
+                      className="px-2.5 py-1 text-[12px] font-medium border border-[#E4E7EC] rounded-md hover:bg-[#F8FAFC] cursor-pointer"
+                    >
+                      Simpan
+                    </button>
+                    {[200, 500].map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() => setRiskInput(String(v))}
+                        className="px-2 py-1 text-[11.5px] text-[#475569] bg-[#F1F5F9] rounded-md cursor-pointer"
+                      >
+                        {v}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-[#64748B]">Semasa: {riskUsc} USC · XAUUSDc 0.01 lot = 0.10 USC/pip</p>
+                </div>
+
                 <button
                   type="button"
                   disabled={tgBusy || !tgStatus?.configured}
@@ -561,6 +670,44 @@ export default function App() {
         </div>
 
         <section
+          aria-label="Berita Merah USD"
+          data-testid="usd-news-banner"
+          className={
+            'flex flex-wrap items-center gap-2 rounded-lg px-4 py-2.5 border ' +
+            (newsStatus?.blocked ? 'bg-[#FEF2F2] border-[#FECACA]' : 'bg-white border-[#E4E7EC]')
+          }
+        >
+          <span
+            className={
+              'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold border ' +
+              (newsStatus?.blocked
+                ? 'bg-[#DC2626] text-white border-[#DC2626]'
+                : newsStatus && !newsStatus.available
+                  ? 'bg-[#FFFBEB] text-[#B45309] border-[#FDE68A]'
+                  : 'bg-[#F1F5F9] text-[#475569] border-[#E2E8F0]')
+            }
+          >
+            {newsStatus?.blocked ? 'Berita Merah USD · Setup baru dijeda' : 'Berita Merah USD'}
+          </span>
+          <span className="text-[12px] text-[#475569]">
+            {!newsStatus
+              ? 'Memuatkan kalendar berita...'
+              : !newsStatus.available
+                ? 'Kalendar tidak tersedia — tapisan berita tidak digunakan sementara'
+                : newsStatus.blocked && newsStatus.activeEvent
+                  ? newsStatus.activeEvent.title + ' · ' + newsStatus.activeEvent.timeMyt + ' — tiada setup baru ±30 minit (trade aktif terus diurus: BE / TP / SL)'
+                  : newsStatus.nextEvent
+                    ? 'Seterusnya: ' + newsStatus.nextEvent.title + ' · ' + newsStatus.nextEvent.timeMyt +
+                      (newsStatus.nextEvent.minutesUntil !== undefined
+                        ? ' (' + (newsStatus.nextEvent.minutesUntil >= 60
+                            ? Math.floor(newsStatus.nextEvent.minutesUntil / 60) + 'j ' + (newsStatus.nextEvent.minutesUntil % 60) + 'm'
+                            : newsStatus.nextEvent.minutesUntil + 'm') + ' lagi)'
+                        : '')
+                    : 'Tiada berita merah USD akan datang minggu ini'}
+          </span>
+        </section>
+
+        <section
           aria-label="Arah H1 semasa"
           className="flex flex-wrap items-center gap-2 bg-white border border-[#E4E7EC] rounded-lg px-4 py-2.5"
           data-testid="h1-direction-strip"
@@ -649,6 +796,21 @@ export default function App() {
                       · TP{' '}
                       {formatPrice(card.setup.pair, card.setup.takeProfit)}
                     </div>
+                    {(() => {
+                      const rec = lotRecs[(pair + ':' + card.tf) as SlotKey];
+                      if (!rec) return null;
+                      return (
+                        <div
+                          className="basis-full text-[12px] font-mono tabular-nums text-[#0F172A]"
+                          data-testid={'lot-rec-' + card.tf}
+                        >
+                          Risiko {rec.riskUsc} USC → Cadangan Lot: {rec.recommendedLot.toFixed(2)} lot (
+                          {rec.layerCount001} layer × 0.01) · SL {rec.slPips.toFixed(1)} pip
+                          {card.setup.pair === 'WTI' ? ' · WTI standard (anggaran)' : ''}
+                          {rec.minLotClamped ? ' · lot minimum' : ''}
+                        </div>
+                      );
+                    })()}
                   </div>
                 ) : (
                   <div className="mt-2 text-[12.5px] text-[#64748B]">
@@ -805,6 +967,7 @@ export default function App() {
               tierFilter={tierFilter}
               onChangeTierFilter={setTierFilter}
               stats={statsFiltered}
+              exportHref="/api/ftr/history.csv"
             />
           </>
         )}
@@ -818,6 +981,7 @@ export default function App() {
             onChangeTierFilter={setTierFilter}
             stats={statsFiltered}
             expanded
+            exportHref="/api/ftr/history.csv"
           />
         )}
 

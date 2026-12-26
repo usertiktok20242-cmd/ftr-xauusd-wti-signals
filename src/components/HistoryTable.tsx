@@ -10,6 +10,7 @@ interface HistoryTableProps {
   onChangeTierFilter: (next: 'ALL' | RiskTier) => void;
   stats: WinrateStats;
   expanded?: boolean;
+  exportHref?: string;
 }
 
 function formatShortDate(iso: string): string {
@@ -29,6 +30,7 @@ export function HistoryTable({
   onChangeTierFilter,
   stats,
   expanded = false,
+  exportHref,
 }: HistoryTableProps) {
   return (
     <section
@@ -44,6 +46,17 @@ export function HistoryTable({
             Setup dikunci direkod secara automatik selepas TP, SL atau tutup BE (SL di entry selepas +50 pip).
           </p>
         </div>
+
+        {exportHref && (
+          <a
+            href={exportHref}
+            download
+            data-testid="export-csv"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-white bg-[#0A0A0A] hover:bg-[#1E293B] rounded-md transition-colors"
+          >
+            Eksport CSV
+          </a>
+        )}
 
         {/* Interactive segmented filter */}
         <div

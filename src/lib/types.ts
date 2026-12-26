@@ -52,6 +52,7 @@ export interface TelegramStatus {
   hasToken: boolean;
   hasChatId: boolean;
   tiers: Record<RiskTier, boolean>;
+  riskUsc?: number;
 }
 
 export interface FtrSetup {
@@ -104,6 +105,8 @@ export interface ClosedSetupRecord {
   entryPrice: number;
   stopLoss: number;
   takeProfit: number;
+  zoneLow?: number;
+  zoneHigh?: number;
   closePrice: number;
   outcome: SetupOutcome;
   pips: number; // positive for WIN, negative for LOSS, 0 for MISSED_TP / BE
@@ -154,6 +157,42 @@ export interface ServerFtrState {
   updatedAt: string;
   h1Direction?: Record<PairKey, SetupDirection | null>;
   h1ClosedBars?: Record<PairKey, number>;
+  news?: UsdNewsStatus;
+  riskUsc?: number;
+  lotRecommendations?: Partial<Record<SlotKey, LotRecommendation | null>>;
+}
+
+export interface LotRecommendation {
+  pair: PairKey;
+  riskUsc: number;
+  slDistance: number;
+  slPips: number;
+  recommendedLot: number;
+  layerCount001: number;
+  minLotClamped: boolean;
+  estRiskUsc: number;
+  accountLabel: string;
+}
+
+export interface UsdNewsEventInfo {
+  title: string;
+  timeMs: number;
+  timeMyt: string;
+  minutesUntil?: number;
+  minutesSince?: number;
+}
+
+export interface UsdNewsStatus {
+  available: boolean;
+  blocked: boolean;
+  windowMinutes: number;
+  activeEvent: UsdNewsEventInfo | null;
+  nextEvent: UsdNewsEventInfo | null;
+  previousEvent: UsdNewsEventInfo | null;
+  upcoming: UsdNewsEventInfo[];
+  fetchedAt: string | null;
+  source: string;
+  note?: string;
 }
 
 export interface AppPersistedState {

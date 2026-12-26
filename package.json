@@ -10,7 +10,7 @@
     "start": "node server.js",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/lib/ftrEngine.test.ts"
+    "test": "tsx --test src/lib/ftrEngine.test.ts src/lib/deskExtras.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

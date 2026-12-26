@@ -19,6 +19,21 @@ import {
   makeSlotKey,
   SCANNER_TIMEFRAMES,
 } from './src/lib/ftrEngine.js';
+import {
+  DEFAULT_RISK_USC,
+  REFERENCE_RISK_USC,
+  buildTelegramFtbMessage,
+  buildTelegramMissedTpMessage,
+  computeNewsStatus,
+  formatLotRecommendationLine,
+  historyToCsv,
+  mergeHistory,
+  parseUsdHighImpactEvents,
+  recommendLotForSetup,
+  sanitizeRiskUsc,
+  type NewsStatus,
+  type UsdNewsEvent,
+} from './src/lib/deskExtras.js';
 import type {
   ClosedSetupRecord,
   FtrSetup,
@@ -633,6 +648,164 @@ function saveServerFtrState(): void {
 }
 
 // ---------------------------------------------------------------------------
+// USD Red News Filter (±30 minutes) — ForexFactory free weekly JSON, cached
+// ---------------------------------------------------------------------------
+
+const NEWS_URLS = [
+  'https://nfs.faireconomy.media/ff_calendar_thisweek.json',
+  'https://nfs.faireconomy.media/ff_calendar_nextweek.json',
+];
+const NEWS_CACHE_FILE = path.resolve(DATA_DIR, 'usd-news-cache.json');
+const NEWS_REFRESH_MS = 45 * 60_000;
+const NEWS_RETRY_MS = 10 * 60_000;
+
+let usdNewsEvents: UsdNewsEvent[] = [];
+let usdNewsFetchedAt: string | null = null;
+let usdNewsFetchedMs = 0;
+let usdNewsLastError: string | null = null;
+let usdNewsFetching = false;
+
+try {
+  if (fs.existsSync(NEWS_CACHE_FILE)) {
+    const cached = JSON.parse(fs.readFileSync(NEWS_CACHE_FILE, 'utf8')) as { events?: unknown; fetchedAt?: string };
+    if (Array.isArray(cached.events)) {
+      usdNewsEvents = (cached.events as UsdNewsEvent[]).filter(
+        (e) => e && typeof e.timeMs === 'number' && typeof e.title === 'string',
+      );
+      usdNewsFetchedAt = typeof cached.fetchedAt === 'string' ? cached.fetchedAt : null;
+      usdNewsFetchedMs = usdNewsFetchedAt ? Date.parse(usdNewsFetchedAt) || 0 : 0;
+    }
+  }
+} catch {
+  // No cache
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs = 12_000): Promise<unknown> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as unknown;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function refreshUsdNews(force = false): Promise<void> {
+  if (usdNewsFetching) return;
+  const age = Date.now() - usdNewsFetchedMs;
+  if (!force && usdNewsFetchedMs && age < NEWS_REFRESH_MS) return;
+  usdNewsFetching = true;
+  try {
+    const collected: UsdNewsEvent[] = [];
+    let okCount = 0;
+    let lastErr = '';
+    for (const url of NEWS_URLS) {
+      try {
+        const data = await fetchJsonWithTimeout(url);
+        collected.push(...parseUsdHighImpactEvents(data));
+        okCount += 1;
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : String(err);
+        if (url === NEWS_URLS[0]) break; // this-week feed failed: keep old cache
+      }
+    }
+    if (okCount === 0) {
+      usdNewsLastError = lastErr || 'fetch failed';
+      console.warn(`[News] Kalendar berita USD tidak tersedia (${usdNewsLastError}); guna cache lama jika ada.`);
+      return;
+    }
+    // Keep previously cached events that are older than the new feed window (e.g. earlier this week
+    // after a week rollover) only if still within the last 2 days, plus all new events.
+    const merged = parseUsdHighImpactEvents(
+      collected.map((e) => ({ title: e.title, country: 'USD', impact: 'High', date: new Date(e.timeMs).toISOString() })),
+    );
+    const minNew = merged.length ? merged[0].timeMs : Infinity;
+    const kept = usdNewsEvents.filter((e) => e.timeMs < minNew && e.timeMs > Date.now() - 2 * 86400_000);
+    usdNewsEvents = [...kept, ...merged].sort((a, b) => a.timeMs - b.timeMs);
+    usdNewsFetchedAt = new Date().toISOString();
+    usdNewsFetchedMs = Date.now();
+    usdNewsLastError = null;
+    try {
+      ensureDataDir();
+      fs.writeFileSync(NEWS_CACHE_FILE, JSON.stringify({ events: usdNewsEvents, fetchedAt: usdNewsFetchedAt }), {
+        mode: 0o600,
+      });
+    } catch {
+      // memory only
+    }
+  } catch (err) {
+    usdNewsLastError = err instanceof Error ? err.message : String(err);
+  } finally {
+    usdNewsFetching = false;
+  }
+}
+
+function getNewsStatus(nowMs = Date.now()): NewsStatus {
+  // Cache older than 3 days is treated as unavailable (stale week) -> filter not applied.
+  const stale = !usdNewsFetchedMs || nowMs - usdNewsFetchedMs > 3 * 86400_000;
+  const available = usdNewsEvents.length > 0 ? !stale || usdNewsEvents.some((e) => e.timeMs > nowMs - 86400_000) : Boolean(usdNewsFetchedMs) && !stale;
+  return computeNewsStatus(usdNewsEvents, nowMs, {
+    available,
+    fetchedAt: usdNewsFetchedAt,
+    note: available
+      ? undefined
+      : `Kalendar berita USD tidak tersedia${usdNewsLastError ? ` (${usdNewsLastError})` : ''} — tapisan berita tidak digunakan.`,
+  });
+}
+
+function isNewsBlockedNow(nowMs = Date.now()): boolean {
+  try {
+    return getNewsStatus(nowMs).blocked;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Risk setting (USC per setup) for lot / 0.01-layer recommendation
+// ---------------------------------------------------------------------------
+
+const RISK_PREFS_FILE = path.resolve(DATA_DIR, 'risk-preferences.json');
+
+function loadRiskUsc(): number {
+  const envDefault = sanitizeRiskUsc(process.env.DEFAULT_RISK_USC, DEFAULT_RISK_USC);
+  try {
+    if (fs.existsSync(RISK_PREFS_FILE)) {
+      const saved = JSON.parse(fs.readFileSync(RISK_PREFS_FILE, 'utf8')) as { riskUsc?: unknown };
+      return sanitizeRiskUsc(saved.riskUsc, envDefault);
+    }
+  } catch {
+    // env default
+  }
+  return envDefault;
+}
+
+let riskUscSetting = loadRiskUsc();
+
+function saveRiskUsc(): void {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(RISK_PREFS_FILE, JSON.stringify({ riskUsc: riskUscSetting }), { mode: 0o600 });
+  } catch {
+    // memory only
+  }
+}
+
+function lotRecommendationsForSlots(): Record<string, ReturnType<typeof recommendLotForSetup> | null> {
+  const out: Record<string, ReturnType<typeof recommendLotForSetup> | null> = {};
+  for (const key of SLOT_KEYS) {
+    const setup = serverFtrState.slots[key]?.lockedSetup;
+    out[key] = setup ? recommendLotForSetup(setup, riskUscSetting) : null;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Telegram Bot Notifications (TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)
 // ---------------------------------------------------------------------------
 
@@ -845,6 +1018,12 @@ function buildTelegramSetupMessage(setup: FtrSetup): string {
     `<b>BE:</b> Bila untung +50 pip, SL dialih ke entry ${e(formatPrice(setup.pair, setup.entryPrice))}`,
     `<b>TP:</b> ${e(formatPrice(setup.pair, setup.takeProfit))} (+${setup.rewardPips.toFixed(1)} pips)`,
     `<b>R:R:</b> 1:${setup.riskReward.toFixed(2)}`,
+    `<b>Lot:</b> ${e(formatLotRecommendationLine(recommendLotForSetup(setup, riskUscSetting)))}`,
+    ...(riskUscSetting !== REFERENCE_RISK_USC
+      ? [
+          `<b>Rujukan:</b> ${e(formatLotRecommendationLine(recommendLotForSetup(setup, REFERENCE_RISK_USC)))}`,
+        ]
+      : []),
   ].join('\n');
 }
 
@@ -896,6 +1075,26 @@ function buildTelegramBreakevenMessage(setup: FtrSetup): string {
   ].join('\n');
 }
 
+async function notifyTelegramFtb(setup: FtrSetup, triggerPrice: number): Promise<boolean> {
+  if (!TELEGRAM_CONFIGURED) return false;
+  const tier = setup.riskTier ?? getRiskTierForTimeframe(setup.timeframe);
+  if (!telegramTiers[tier]) return false;
+  const key = `${setup.id}:ftb`;
+  if (telegramSentIds.has(key) || telegramInFlightIds.has(key)) return false;
+
+  telegramInFlightIds.add(key);
+  try {
+    const res = await sendTelegramMessage(buildTelegramFtbMessage(setup, triggerPrice, riskUscSetting));
+    if (res.ok) {
+      rememberTelegramSentId(key);
+      return true;
+    }
+    return false;
+  } finally {
+    telegramInFlightIds.delete(key);
+  }
+}
+
 async function notifyTelegramBreakeven(setup: FtrSetup): Promise<boolean> {
   if (!TELEGRAM_CONFIGURED) return false;
   const tier = setup.riskTier ?? getRiskTierForTimeframe(setup.timeframe);
@@ -937,7 +1136,13 @@ async function notifyTelegramSetup(setup: FtrSetup): Promise<boolean> {
 
 async function notifyTelegramOutcome(record: ClosedSetupRecord): Promise<boolean> {
   if (!TELEGRAM_CONFIGURED) return false;
-  if (record.outcome !== 'WIN' && record.outcome !== 'LOSS' && record.outcome !== 'BE') return false;
+  if (
+    record.outcome !== 'WIN' &&
+    record.outcome !== 'LOSS' &&
+    record.outcome !== 'BE' &&
+    record.outcome !== 'MISSED_TP'
+  )
+    return false;
   const tier = record.riskTier ?? getRiskTierForTimeframe(record.timeframe);
   if (!telegramTiers[tier]) return false;
   const key = `${record.id}:outcome:${record.outcome}`;
@@ -945,7 +1150,9 @@ async function notifyTelegramOutcome(record: ClosedSetupRecord): Promise<boolean
 
   telegramInFlightIds.add(key);
   try {
-    const res = await sendTelegramMessage(buildTelegramOutcomeMessage(record));
+    const res = await sendTelegramMessage(
+      record.outcome === 'MISSED_TP' ? buildTelegramMissedTpMessage(record) : buildTelegramOutcomeMessage(record),
+    );
     if (res.ok) {
       rememberTelegramSentId(key);
       return true;
@@ -970,6 +1177,7 @@ async function runServerFtrScan(): Promise<void> {
     const nowIso = new Date().toISOString();
     const nowMs = Date.now();
     let dirty = false;
+    const newsBlocked = isNewsBlockedNow(nowMs);
 
     const pairs: PairKey[] = ['XAUUSD', 'WTI'];
     for (const pair of pairs) {
@@ -995,7 +1203,7 @@ async function runServerFtrScan(): Promise<void> {
         const h1Direction = getLiveH1Direction(pair);
 
         if (!slot.lockedSetup) {
-          const fresh = detectFreshFtrSetup(
+          let fresh = detectFreshFtrSetup(
             pair,
             tf,
             candles,
@@ -1003,6 +1211,9 @@ async function runServerFtrScan(): Promise<void> {
             slot.lastScannedCandleTime,
             detectOptions,
           );
+          // USD red news ±30 min: pause issuing NEW setups (candidate is not marked used,
+          // so it can still lock after the window if it remains fresh).
+          if (fresh && newsBlocked) fresh = null;
           // H1 direction filter (24h, no time filter): lock only when aligned with H1.
           // Counter-H1 / H1-null candidates are NOT marked used, so they can lock later if H1 aligns.
           if (fresh && isSetupAlignedWithH1(fresh.direction, h1Direction)) {
@@ -1025,9 +1236,21 @@ async function runServerFtrScan(): Promise<void> {
           }
         } else {
           const wasBeArmed = Boolean(slot.lockedSetup.beArmed);
+          const wasWaiting = slot.lockedSetup.status === 'WAITING_FTB';
+          const lockedBefore = slot.lockedSetup;
           const res = advanceLockedSetup(slot.lockedSetup, quote.price, nowIso);
           if (res.changed) {
             dirty = true;
+            // FTB triggered: WAITING_FTB -> ACTIVE (or closed on the same tick after entering).
+            const ftbTriggered =
+              wasWaiting &&
+              ((res.nextSetup && res.nextSetup.status === 'ACTIVE') ||
+                (res.closedRecord && res.closedRecord.outcome !== 'MISSED_TP'));
+            if (ftbTriggered) {
+              const activeSetup: FtrSetup =
+                res.nextSetup ?? { ...lockedBefore, status: 'ACTIVE', enteredAt: nowIso };
+              void notifyTelegramFtb(activeSetup, quote.price);
+            }
             if (res.closedRecord) {
               const rec = res.closedRecord;
               rememberUsedSetup(slotKey, slot.lockedSetup);
@@ -1042,7 +1265,9 @@ async function runServerFtrScan(): Promise<void> {
                 usedZoneKeys: serverFtrState.usedSetups[slotKey].zones,
               });
               const nextFresh =
-                candidate && isSetupAlignedWithH1(candidate.direction, h1Direction) ? candidate : null;
+                candidate && !newsBlocked && isSetupAlignedWithH1(candidate.direction, h1Direction)
+                  ? candidate
+                  : null;
               if (nextFresh) {
                 nextFresh.h1Direction = h1Direction ?? nextFresh.direction;
                 rememberUsedSetup(slotKey, nextFresh);
@@ -1088,6 +1313,10 @@ async function startServer() {
   setInterval(() => {
     void runServerFtrScan();
   }, 5_000);
+  void refreshUsdNews(true);
+  setInterval(() => {
+    void refreshUsdNews();
+  }, NEWS_RETRY_MS);
 
   const app = express();
   const port = Number(process.env.PORT || 3000);
@@ -1141,7 +1370,47 @@ async function startServer() {
       ...serverFtrState,
       h1Direction: getH1DirectionSnapshot(),
       h1ClosedBars: getH1ClosedBarsSnapshot(),
+      news: getNewsStatus(),
+      riskUsc: riskUscSetting,
+      lotRecommendations: lotRecommendationsForSlots(),
     });
+  });
+
+  app.get('/api/news/usd', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getNewsStatus());
+  });
+
+  app.get('/api/ftr/history.csv', (_req: Request, res: Response) => {
+    const stamp = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="ftr-sejarah-${stamp}.csv"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(historyToCsv(serverFtrState.history));
+  });
+
+  // Idempotent merge of client-backed history (e.g. localStorage backup after a Render restart).
+  app.post('/api/ftr/history/sync', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { history?: unknown };
+    const incoming = Array.isArray(body.history) ? body.history : Array.isArray(req.body) ? req.body : [];
+    const before = serverFtrState.history.length;
+    const { history, added } = mergeHistory(serverFtrState.history, incoming);
+    if (added > 0) {
+      serverFtrState.history = history;
+      // Restored closed setups must never be locked again.
+      for (const key of SLOT_KEYS) {
+        const [pair, tf] = key.split(':');
+        const used = serverFtrState.usedSetups[key];
+        for (const rec of history) {
+          if (rec.pair === pair && rec.timeframe === tf && !used.ids.includes(rec.id)) used.ids.push(rec.id);
+        }
+        if (used.ids.length > USED_SETUPS_MAX) used.ids = used.ids.slice(-USED_SETUPS_MAX);
+      }
+      serverFtrState.updatedAt = new Date().toISOString();
+      saveServerFtrState();
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, added, before, total: serverFtrState.history.length, history: serverFtrState.history });
   });
 
   app.get('/api/telegram/status', (_req: Request, res: Response) => {
@@ -1151,6 +1420,7 @@ async function startServer() {
       hasToken: Boolean(TELEGRAM_BOT_TOKEN),
       hasChatId: Boolean(TELEGRAM_CHAT_ID),
       tiers: { ...telegramTiers },
+      riskUsc: riskUscSetting,
     });
   });
 
@@ -1177,7 +1447,12 @@ async function startServer() {
     };
     telegramTiers = next;
     saveTelegramTiers();
-    res.json({ ok: true, tiers: { ...telegramTiers } });
+    const riskBody = (req.body ?? {}) as { riskUsc?: unknown };
+    if (riskBody.riskUsc !== undefined && riskBody.riskUsc !== null && riskBody.riskUsc !== '') {
+      riskUscSetting = sanitizeRiskUsc(riskBody.riskUsc, riskUscSetting);
+      saveRiskUsc();
+    }
+    res.json({ ok: true, tiers: { ...telegramTiers }, riskUsc: riskUscSetting });
   });
 
   app.get('/api/market', async (req: Request, res: Response) => {
